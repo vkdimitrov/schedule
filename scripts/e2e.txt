@@ -1,0 +1,111 @@
+# Smoke test scenario for scripts/e2e.mjs (see scripts/drive.mjs for the commands).
+
+# --- a shorter generation time than the default, to keep the test quick
+expect .empty | Още няма лекари
+click-text Настройки
+select .settings select | 20
+click-text Лекари
+
+# --- doctors
+expect .empty | Още няма лекари
+click-text Кабинетен лекар
+sleep 200
+type Д-р Иванова
+click-text Клиницист – пълен щат
+sleep 200
+type Д-р Петров
+click-text Клиницист – пълен щат
+sleep 200
+type Д-р Георгиева
+click-text Клиницист – пълен щат
+sleep 200
+type Д-р Димитров
+click-text Клиницист – пълен щат
+sleep 200
+type Д-р Стоянова
+click-text Клиницист – пълен щат
+sleep 200
+type Д-р Николов
+click-text Клиницист – половин щат
+sleep 200
+type Д-р Колев
+sleep 200
+expect .tab.active | 7
+
+# --- a period in which a doctor cannot work, entered next to the vacations
+click .doc-row >> nth=6 >> button:has-text("Не може")
+expect .vac-form | не намаляват нормата
+fill .vac-form input[type="date"] >> nth=0 | 2031-03-04
+fill .vac-form input[type="date"] >> nth=1 | 2031-03-06
+click .vac-form button:has-text("Добави")
+expect .doc-row >> nth=6 >> .tagchip.off | 04.03 – 06.03.2031
+
+# --- generate
+click-text График
+expect .infobar | празен
+click-text Генерирай график
+wait .overlay
+gone .overlay
+expect .toast | всички слотове са запълнени
+expect .infobar | Правилата са спазени
+expect tr.gaps | Всичко е запълнено
+ss e2e-1-generated
+
+# --- nothing changes until editing is switched on
+click tr:has-text("Д-р Колев") td:nth-child(2) button.cell
+expect .toast | натиснете „Редактирай“
+absent .popover
+click-text По дни
+absent table.days select
+click-text По лекари
+
+# --- editing: a manual change that breaks rule 10, then undo
+click-text Редактирай
+expect .edit-banner | Щракнете върху клетка
+click-text По дни
+select table.days tbody tr:not(.rest) td:nth-child(3) select | Д-р Колев
+expect .problems | Правило 10
+ss e2e-2-violation
+click-text По лекари
+expect .infobar | Нарушени правила
+press Control+z
+expect .infobar | Правилата са спазени
+
+# --- cell editor
+click tr:has-text("Д-р Колев") td:nth-child(2) button.cell
+expect .popover | Не може на тази дата
+click .popover .check:has-text("Не може")
+expect .popover .check.on | Не може на тази дата
+press Escape
+press Control+z
+click-text Край на редактирането
+absent .edit-banner
+
+# --- variants: make a second one, go back to the first, drop the second
+expect .variants | Вариант 1
+click-text Нов вариант
+wait .overlay
+gone .overlay
+expect .variant.active | Вариант 2
+click .variant-pick:has-text("Вариант 1")
+expect .variant.active | Вариант 1
+ss e2e-3-variants
+click .variant:has-text("Вариант 2") .variant-x
+absent .variant:has-text("Вариант 2")
+click-text Нов вариант
+wait .overlay
+gone .overlay
+expect .variant.active | Вариант 2
+
+# --- export
+click-text Експорт в Excel
+expect .toast | Записано
+ss e2e-4-exported
+
+# --- other pages render
+click-text Настройки
+expect .settings | Дежурства на лекарите на половин щат
+expect .settings | Резервно копие
+click-text Правила
+expect .help | Няма поредни нощни дежурства
+expect .help | Препоръки, които се следват

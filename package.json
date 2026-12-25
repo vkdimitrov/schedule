@@ -1,0 +1,87 @@
+{
+  "name": "klinichen-grafik",
+  "version": "1.0.0",
+  "productName": "Klinichen Grafik",
+  "description": "График на дежурствата и смените в медицинска клиника",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.cjs",
+  "author": "Klinichen Grafik",
+  "license": "UNLICENSED",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && node scripts/start.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test --test-concurrency=4 \"test/**/*.test.ts\"",
+    "dist:win": "node build.mjs --production && node scripts/dist-win.mjs",
+    "dist:linux": "node build.mjs --production && electron-builder --linux dir --x64",
+    "e2e": "node build.mjs && node scripts/e2e.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "exceljs": "^4.4.0",
+    "highs": "^1.16.1",
+    "playwright-core": "^1.66.1",
+    "preact": "^11.3.0",
+    "typescript": "^7.1.2"
+  },
+  "build": {
+    "appId": "bg.klinichen-grafik.app",
+    "productName": "Klinichen Grafik",
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "dist/**/*",
+      "!dist/**/*.map",
+      "package.json"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "dist/solver.cjs",
+      "dist/highs.wasm"
+    ],
+    "electronLanguages": [
+      "bg",
+      "en-US"
+    ],
+    "npmRebuild": false,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "artifactName": "Klinichen-Grafik-${version}-win-x64.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "shortcutName": "Клиничен график",
+      "uninstallDisplayName": "Клиничен график",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "artifactName": "Klinichen-Grafik-Setup-${version}.${ext}"
+    },
+    "linux": {
+      "target": "dir",
+      "icon": "assets/icon.png",
+      "category": "Office"
+    }
+  }
+}

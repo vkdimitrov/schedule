@@ -1,0 +1,283 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { buildContext } from '../src/core/context.ts';
+import type { ScheduleInput } from '../src/core/context.ts';
+import type { PinInput } from '../src/core/model.ts';
+import { computeStats } from '../src/core/stats.ts';
+import type { Assignments } from '../src/core/types.ts';
+import { validate } from '../src/core/validate.ts';
+import type { Violation } from '../src/core/validate.ts';
+import { solveSchedule } from '../src/solver/solve.ts';
+import type { SolveResult } from '../src/solver/solve.ts';
+import { getHighs, input, team, vac } from './helpers.ts';
+
+const highs = await getHighs();
+
+function solve(inp: ScheduleInput, pins: PinInput[] = [], timeLimit = 4, seed = 7): SolveResult {
+  return solveSchedule(highs, { input: inp, pins, seed, timeLimit });
+}
+
+function errorsOf(inp: ScheduleInput, a: Assignments): Violation[] {
+  return validate(buildContext(inp), a).filter((v) => v.kind === 'error');
+}
+
+const messages = (vs: Violation[]): string => vs.map((v) => v.message).join('\n');
+
+test('a normal team gets a complete, rule-abiding and balanced month', () => {
+  const inp = input(2027, 2, team(5, 2));
+  const res = solve(inp, [], 6);
+  assert.ok(res.ok);
+  assert.equal(res.unfilled, 0);
+  assert.equal(res.relaxed, false);
+  const errs = errorsOf(inp, res.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+
+  const ctx = buildContext(inp);
+  const stats = computeStats(ctx, res.assignments);
+  assert.equal(stats.filledSlots, stats.totalSlots);
+  // The cabinet doctor holds the cabinet on every workday.
+  assert.equal(stats.perDoctor.get('K1')!.counts.cab, 20);
+  // Full-time clinicians end up close to each other.
+  const hours = ['F1', 'F2', 'F3', 'F4', 'F5'].map((id) => stats.perDoctor.get(id)!.hours);
+  assert.ok(Math.max(...hours) - Math.min(...hours) <= 24, `hours ${hours}`);
+  const nights = ['F1', 'F2', 'F3', 'F4', 'F5'].map((id) => stats.perDoctor.get(id)!.nights);
+  assert.ok(Math.max(...nights) - Math.min(...nights) <= 2, `nights ${nights}`);
+});
+
+test('a clinician covers the cabinet while the cabinet doctor is on vacation', () => {
+  const docs = team(5, 1);
+  docs.find((d) => d.id === 'K1')!.vacations = [vac('2027-03-08', '2027-03-19')];
+  const inp = input(2027, 3, docs);
+  const res = solve(inp, [], 6);
+  assert.equal(res.unfilled, 0);
+  const errs = errorsOf(inp, res.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+  for (const date of ['2027-03-08', '2027-03-12', '2027-03-19']) {
+    assert.match(res.assignments[date].cab ?? '', /^F/, date);
+  }
+  // Nothing for the cabinet doctor during the vacation or on the adjoining weekends.
+  for (const [date, day] of Object.entries(res.assignments)) {
+    if (date >= '2027-03-06' && date <= '2027-03-21') assert.ok(!Object.values(day).includes('K1'), date);
+  }
+  assert.equal(res.assignments['2027-03-05'].cab, 'K1');
+  assert.equal(res.assignments['2027-03-22'].cab, 'K1');
+});
+
+test('too few doctors: slots stay empty but no rule is broken', () => {
+  const inp = input(2027, 5, team(2, 0));
+  const res = solve(inp);
+  assert.ok(res.ok);
+  assert.ok(res.unfilled > 0);
+  assert.equal(res.relaxed, false);
+  const all = validate(buildContext(inp), res.assignments);
+  assert.equal(all.filter((v) => v.kind === 'error').length, 0);
+  assert.equal(all.filter((v) => v.kind === 'gap').length, res.unfilled);
+});
+
+test('no doctors at all', () => {
+  const res = solve(input(2027, 2, []));
+  assert.ok(res.ok);
+  assert.equal(res.unfilled, 20 * 4 + 8 * 2);
+  assert.deepEqual(res.assignments, {});
+});
+
+test('locked assignments are kept', () => {
+  const inp = input(2027, 2, team(5, 2));
+  const pins: PinInput[] = [
+    { date: '2027-02-03', slot: 'night', doctorId: 'F3' },
+    { date: '2027-02-06', slot: 'day', doctorId: 'H1' },
+    { date: '2027-02-08', slot: 's1', doctorId: 'F2' },
+    { date: '2027-02-10', slot: 's2', doctorId: 'K1' },
+  ];
+  const res = solve(inp, pins, 6);
+  assert.equal(res.relaxed, false);
+  assert.equal(res.unfilled, 0);
+  for (const p of pins) assert.equal(res.assignments[p.date][p.slot], p.doctorId);
+  const errs = errorsOf(inp, res.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+  // Locking one first shift makes that clinician hold the whole week.
+  for (const date of ['2027-02-08', '2027-02-09', '2027-02-10', '2027-02-11', '2027-02-12']) {
+    const day = res.assignments[date];
+    assert.ok(day.s1 === 'F2' || day.s2 === 'F2', date);
+  }
+});
+
+test('locked assignments that contradict the rules are still kept', () => {
+  const inp = input(2027, 2, team(5, 2));
+  const pins: PinInput[] = [
+    { date: '2027-02-01', slot: 'night', doctorId: 'F1' },
+    { date: '2027-02-02', slot: 'night', doctorId: 'F1' },
+    { date: '2027-02-17', slot: 's1', doctorId: 'H2' },
+  ];
+  const res = solve(inp, pins, 6);
+  assert.ok(res.ok);
+  assert.equal(res.relaxed, true);
+  for (const p of pins) assert.equal(res.assignments[p.date][p.slot], p.doctorId);
+  const errs = errorsOf(inp, res.assignments);
+  // Only the contradictions that were locked in remain.
+  assert.ok(errs.length >= 2, messages(errs));
+  for (const e of errs) assert.ok(e.doctorId === 'F1' || e.doctorId === 'H2', e.message);
+  assert.equal(res.unfilled, 0);
+});
+
+test('months continue each other across the border', () => {
+  const docs = team(5, 2);
+  const march = solve(input(2027, 3, docs), [], 5);
+  assert.equal(errorsOf(input(2027, 3, docs), march.assignments).length, 0);
+
+  // April 2027 starts on a Thursday: 29 March – 2 April is one clinic week.
+  const aprilInput = input(2027, 4, docs, { prev: march.assignments });
+  const april = solve(aprilInput, [], 5);
+  assert.equal(april.relaxed, false);
+  assert.equal(april.unfilled, 0);
+  const errs = errorsOf(aprilInput, april.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+  const marchClinic = new Set([march.assignments['2027-03-31'].s1, march.assignments['2027-03-31'].s2].filter((id) => id?.startsWith('F')));
+  const aprilClinic = new Set([april.assignments['2027-04-01'].s1, april.assignments['2027-04-01'].s2].filter((id) => id?.startsWith('F')));
+  assert.deepEqual([...aprilClinic].sort(), [...marchClinic].sort());
+
+  // Regenerating March while April already exists keeps both consistent.
+  const marchInput = input(2027, 3, docs, { next: april.assignments });
+  const marchAgain = solve(marchInput, [], 5, 99);
+  assert.equal(marchAgain.relaxed, false);
+  const errs2 = errorsOf(marchInput, marchAgain.assignments);
+  assert.equal(errs2.length, 0, messages(errs2));
+});
+
+test('a clinician who cannot continue a border week is replaced without leaving gaps', () => {
+  const docs = team(5, 1);
+  const march = solve(input(2027, 3, docs), [], 5);
+  const holder = march.assignments['2027-03-31'].s1!;
+  // The holder of the first shift goes on vacation from 1 April.
+  const later = docs.map((d) => (d.id === holder ? { ...d, vacations: [vac('2027-04-01', '2027-04-09')] } : d));
+  const aprilInput = input(2027, 4, later, { prev: march.assignments });
+  const april = solve(aprilInput, [], 5);
+  assert.equal(april.unfilled, 0);
+  for (const [date, day] of Object.entries(april.assignments)) {
+    if (date <= '2027-04-11') assert.ok(!Object.values(day).includes(holder), date);
+  }
+});
+
+test('a week nobody can hold in full is shared instead of left empty', () => {
+  const docs = team(3, 1);
+  // 8–12 February: every full-time clinician is away on one of the workdays.
+  docs.find((d) => d.id === 'F1')!.unavailable = ['2027-02-08'];
+  docs.find((d) => d.id === 'F2')!.unavailable = ['2027-02-10'];
+  docs.find((d) => d.id === 'F3')!.vacations = [vac('2027-02-12', '2027-02-12')];
+  const inp = input(2027, 2, docs);
+  const res = solve(inp, [], 6);
+  assert.equal(res.unfilled, 0);
+  assert.equal(res.relaxed, false);
+
+  const ctx = buildContext(inp);
+  const errs = errorsOf(inp, res.assignments);
+  assert.ok(errs.length >= 1, 'sharing a week is reported as a deviation from rule 5');
+  for (const e of errs) {
+    assert.equal(e.code, 'week-block', e.message);
+    assert.equal(ctx.days[e.cells[0].t].week, ctx.days[7].week, e.message);
+  }
+  // As few clinicians as possible share it: two are enough here.
+  const sharing = new Set<string>();
+  for (const date of ['2027-02-08', '2027-02-09', '2027-02-10', '2027-02-11', '2027-02-12']) {
+    for (const slot of ['s1', 's2'] as const) {
+      const id = res.assignments[date][slot]!;
+      if (id.startsWith('F')) sharing.add(id);
+    }
+  }
+  assert.equal(sharing.size, 2, [...sharing].join(','));
+});
+
+test('hours are a target, never a limit: a lone doctor gets gaps, not broken rules', () => {
+  const lone = input(2027, 3, team(1, 0, 0));
+  const awayColleague = input(2027, 3, team(2, 0, 0));
+  awayColleague.doctors.find((d) => d.id === 'F2')!.vacations = [vac('2027-03-01', '2027-03-30')];
+  const noNorm = input(2027, 3, team(1, 1, 0));
+  noNorm.norms = { ...noNorm.norms, half: 0 };
+
+  for (const [name, inp] of [['lone', lone], ['colleague away', awayColleague], ['zero norm', noNorm]] as const) {
+    const res = solve(inp, [], 3);
+    assert.ok(res.ok, name);
+    assert.equal(res.relaxed, false, name);
+    assert.ok(res.unfilled > 0, name);
+    const errs = errorsOf(inp, res.assignments);
+    assert.equal(errs.length, 0, `${name}: ${messages(errs)}`);
+  }
+});
+
+test('a border week goes on with whoever began it and is able to continue', () => {
+  // 29–31 March: F1 on the first shift, F2 on the second. F1 then goes on vacation.
+  const prev: Assignments = {};
+  for (const date of ['2027-03-29', '2027-03-30', '2027-03-31']) prev[date] = { s1: 'F1', s2: 'F2', cab: 'K1' };
+  const docs = team(5, 2);
+  docs.find((d) => d.id === 'F1')!.vacations = [vac('2027-04-01', '2027-04-09')];
+  const inp = input(2027, 4, docs, { prev });
+  for (const seed of [1, 2, 3, 4]) {
+    const res = solve(inp, [], 3, seed);
+    assert.equal(res.unfilled, 0);
+    assert.equal(res.relaxed, false);
+    // F2 continues on both days; only F1's unavoidable break of the week is reported.
+    for (const date of ['2027-04-01', '2027-04-02']) {
+      const day = res.assignments[date];
+      assert.ok(day.s1 === 'F2' || day.s2 === 'F2', `seed ${seed} ${date}`);
+    }
+    const errs = errorsOf(inp, res.assignments);
+    assert.deepEqual(errs.map((e) => `${e.code}:${e.doctorId}`), ['week-block:F1'], `seed ${seed}: ${messages(errs)}`);
+  }
+});
+
+test('an archived cabinet doctor\'s second shifts do not bind the border week', () => {
+  const docs = team(5, 2, 2);
+  docs.find((d) => d.id === 'K1')!.archived = true;
+
+  // March ended with F1 on the first shift and the (now archived) cabinet doctor on the second.
+  const prev: Assignments = {};
+  for (const date of ['2027-03-29', '2027-03-30', '2027-03-31']) prev[date] = { s1: 'F1', s2: 'K1', cab: 'K1' };
+  const inp = input(2027, 4, docs, { prev });
+  for (const seed of [1, 2, 3]) {
+    const res = solve(inp, [], 3, seed);
+    const errs = errorsOf(inp, res.assignments);
+    assert.equal(errs.length, 0, `seed ${seed}: ${messages(errs)}`);
+    for (const date of ['2027-04-01', '2027-04-02']) {
+      const day = res.assignments[date];
+      assert.ok(day.s1 === 'F1' || day.s2 === 'F1', `seed ${seed} ${date}: F1 continues`);
+    }
+  }
+
+  // Only the cabinet doctor worked the clinic there: the April days are free for anyone.
+  const onlyCabinet: Assignments = {};
+  for (const date of ['2027-03-29', '2027-03-30', '2027-03-31']) onlyCabinet[date] = { s2: 'K1', cab: 'K1' };
+  const free = input(2027, 4, docs, { prev: onlyCabinet });
+  const res = solve(free, [], 3);
+  assert.equal(errorsOf(free, res.assignments).length, 0);
+});
+
+test('a Saturday marked as a workday is staffed by the clinicians of that week', () => {
+  const inp = input(2027, 2, team(5, 2), { dayOverrides: { '2027-02-13': 'workday' } });
+  const res = solve(inp, [], 5);
+  assert.equal(res.unfilled, 0);
+  const errs = errorsOf(inp, res.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+  const week = new Set<string>();
+  for (const date of ['2027-02-08', '2027-02-09', '2027-02-10', '2027-02-11', '2027-02-12']) {
+    for (const slot of ['s1', 's2'] as const) week.add(res.assignments[date][slot]!);
+  }
+  assert.ok(week.has(res.assignments['2027-02-13'].s1!), 'the Saturday first shift goes to a clinician of that week');
+});
+
+test('archived doctors receive nothing new', () => {
+  const docs = team(5, 1);
+  docs.find((d) => d.id === 'F5')!.archived = true;
+  const inp = input(2027, 2, docs);
+  const res = solve(inp, [{ date: '2027-02-20', slot: 'day', doctorId: 'F5' }]);
+  let count = 0;
+  for (const day of Object.values(res.assignments)) for (const id of Object.values(day)) if (id === 'F5') count++;
+  assert.equal(count, 1);
+});
+
+test('different seeds give different but equally valid schedules', () => {
+  const inp = input(2027, 2, team(5, 2));
+  const a = solve(inp, [], 3, 1);
+  const b = solve(inp, [], 3, 2);
+  assert.notDeepEqual(a.assignments, b.assignments);
+  assert.equal(errorsOf(inp, a.assignments).length + errorsOf(inp, b.assignments).length, 0);
+});
