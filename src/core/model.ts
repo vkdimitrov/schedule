@@ -8,11 +8,17 @@
  *
  * The objective (costMain) balances hours against the norms, spreads night and
  * weekend duties fairly and prefers tidy weeks.
+ *
+ * Three kinds of slots:
+ *  - regular shifts (cabinet, I, II, day duty, night duty) have to be filled;
+ *  - the second doctor of the first shift (s1b) is optional: a resident, or a full-time
+ *    clinician who would otherwise stay under the norm;
+ *  - on call (ocd, ocn) is needed exactly when a resident holds the shift behind it.
  */
 import type { Ctx, DocCtx } from './context.ts';
 import { borderWeekHolders, isAbsent, neighborDay, typeProblem } from './context.ts';
 import type { Slot } from './types.ts';
-import { ALL_SLOTS, DAYTIME_SLOTS, SLOT_HOURS } from './types.ts';
+import { ALL_SLOTS, DAYTIME_SLOTS, MORNING_SLOTS, ONCALL_SLOTS, SLOT_HOURS, WORK_SLOTS, isOnCall, onCallFor, supervisedBy } from './types.ts';
 
 export interface PinInput {
   date: string;
@@ -41,10 +47,42 @@ export const WEIGHTS = {
    * purpose: counting single shifts would reward splitting weeks to even the numbers out.
    */
   clinicWeeks: [[0.5, 2], [0.5, 8], [Infinity, 16]] as Segments,
+  /**
+   * a full-time clinician who holds no clinic week at all. Duplicated first shifts can
+   * make up the hours, which is why this needs a price of its own: being the second
+   * doctor all month is not the same as taking one's turn in the clinic.
+   */
+  noClinicWeek: 20,
   /** half-time doctors: distance from the wanted day : night duty mix, in duties */
   halfMix: [[0.25, 2], [0.75, 12], [Infinity, 30]] as Segments,
+  /** deviation from the fair share of turns on call, in turns */
+  onCallShare: [[1, 1.5], [1, 4], [Infinity, 8]] as Segments,
+  /**
+   * somebody on call: every shift a resident takes other than the first one ties
+   * another doctor to the phone, so a resident gets one for the hours still missing
+   * to the norm, not to take work off the clinicians
+   */
+  onCall: 15,
+  /**
+   * a workday on which no resident sits beside the clinician although one could.
+   * Residents work mainly first shifts: their other duties then fall where no first
+   * shift is lost (weekends, Saturday nights) rather than on weekday nights, which
+   * cost two of them.
+   */
+  residentAway: 10,
+  /**
+   * on call, and on a shift right afterwards. `day`: on call until 20:00, a shift the
+   * next morning. `night`: on call all night and a shift in the morning, or on call
+   * all day and the night duty of the same evening – no break in between.
+   */
+  callBeforeShift: { day: 7, night: 14 },
   /** a 12-hour day in the clinic (I + II, or cabinet + II for a covering clinician) */
   double: 2,
+  /**
+   * on top of that, when the first half of such a day is a duplicated shift: hours are
+   * better filled up on a free day than by making a day of one's own second shift longer
+   */
+  doubleDuplicate: 5,
   /** five 12-hour days in a row: a whole Monday–Friday week of cabinet + II or of I + II */
   longWeek: 15,
   /** day duties on two consecutive rest days */
@@ -87,7 +125,7 @@ export interface BuiltModel {
   costSlack: Float64Array;
   /** assignment variables (free and pinned) */
   x: XVar[];
-  /** "slot stays empty" indicator columns, sorted ascending */
+  /** "slot stays empty" indicator columns (regular shifts and needed on-call slots), sorted ascending */
   unfilledCols: number[];
   /** rule slack columns, sorted ascending */
   slackCols: number[];
@@ -186,7 +224,8 @@ export function makeRng(seed: number): () => number {
   };
 }
 
-const SLOT_INDEX: Readonly<Record<Slot, number>> = { cab: 0, s1: 1, s2: 2, day: 3, night: 4 };
+const NS = ALL_SLOTS.length;
+const SLOT_INDEX = Object.fromEntries(ALL_SLOTS.map((slot, i) => [slot, i])) as Readonly<Record<Slot, number>>;
 
 /** The part of a clinic week that lies in an adjacent month. */
 interface BorderSide {
@@ -208,25 +247,53 @@ function borderSide(ctx: Ctx, nums: readonly number[], work: readonly number[], 
   return { nums, holders, continuing };
 }
 
-/** Splits the month's hours between the doctors in proportion to their norms. */
-function hourTargets(ctx: Ctx, total: number, minHours: readonly number[]): number[] {
+/**
+ * Target hours per doctor.
+ *
+ * The regular shifts are worked whatever happens, so their hours are shared in
+ * proportion to the norms: when there is more work than the norms cover, everybody
+ * goes over by the same share; when there is less, everybody stays under by the same
+ * share. On top of that comes the second seat of the first shift:
+ *
+ *  - a resident sits there whenever possible (`seat`), and needs regular shifts only
+ *    for what is still missing to the norm;
+ *  - a full-time clinician who stays under the norm fills up with duplicated first
+ *    shifts, as far as the seats nobody else takes (`freeSeats`) allow, and no further.
+ *
+ * @param regular hours of the regular shifts that can be filled
+ * @param seat per doctor: hours as second doctor of the first shift counted on in advance
+ * @param freeSeats hours of second-doctor seats that no resident takes
+ * @param minHours per doctor: hours that are theirs whatever happens (locked or without another candidate)
+ */
+function hourTargets(ctx: Ctx, regular: number, seat: readonly number[], freeSeats: number, minHours: readonly number[]): number[] {
   const targets = minHours.slice();
   let pool = ctx.docs.filter((dc) => dc.active && dc.norm > 0);
-  let remaining = total;
+  /** share of the regular hours: the norm, less what a resident gets from the seat */
+  const weight = (dc: DocCtx): number => Math.max(0, dc.norm - seat[dc.i]);
+  let remaining = regular;
   for (const dc of ctx.docs) if (!pool.includes(dc)) remaining -= minHours[dc.i];
 
   while (pool.length > 0) {
-    const sumNorm = pool.reduce((s, dc) => s + dc.norm, 0);
-    const ratio = remaining / sumNorm;
+    const sum = pool.reduce((acc, dc) => acc + weight(dc), 0);
+    const ratio = sum > 0 ? Math.max(0, remaining) / sum : 0;
+    const share = (dc: DocCtx): number => seat[dc.i] + weight(dc) * ratio;
     // Doctors whose unavoidable hours already exceed their share keep those hours;
     // the rest is shared out again between the others.
-    const over = pool.filter((dc) => dc.norm * ratio < minHours[dc.i] - 1e-9);
+    const over = pool.filter((dc) => share(dc) < minHours[dc.i] - 1e-9);
     if (over.length === 0) {
-      for (const dc of pool) targets[dc.i] = dc.norm * ratio;
+      for (const dc of pool) targets[dc.i] = share(dc);
       break;
     }
-    for (const dc of over) remaining -= minHours[dc.i];
+    for (const dc of over) remaining -= Math.max(0, minHours[dc.i] - seat[dc.i]);
     pool = pool.filter((dc) => !over.includes(dc));
+  }
+
+  // Duplicated first shifts for the clinicians who are left under the norm.
+  const short = ctx.docs.filter((dc) => dc.active && dc.doc.type === 'full' && dc.norm > targets[dc.i]);
+  const missing = short.reduce((acc, dc) => acc + dc.norm - targets[dc.i], 0);
+  if (missing > 0 && freeSeats > 0) {
+    const part = Math.min(1, freeSeats / missing);
+    for (const dc of short) targets[dc.i] += (dc.norm - targets[dc.i]) * part;
   }
   return targets;
 }
@@ -242,54 +309,135 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
   for (const p of pins) {
     const day = dayByDate.get(p.date);
     if (!day || !day.slots.includes(p.slot) || !p.doctorId) continue;
-    pinAt.set(day.idx * 5 + SLOT_INDEX[p.slot], p.doctorId);
+    pinAt.set(day.idx * NS + SLOT_INDEX[p.slot], p.doctorId);
   }
+  const pinnedId = (t: number, slot: Slot): string | undefined => pinAt.get(t * NS + SLOT_INDEX[slot]);
 
   /* ---------------- assignment variables and coverage ---------------- */
 
-  const xCol = new Int32Array(D * n * 5).fill(-1);
-  const X = (d: number, t: number, slot: Slot): number => (t < 0 || t >= n ? -1 : xCol[(d * n + t) * 5 + SLOT_INDEX[slot]]);
+  const xCol = new Int32Array(D * n * NS).fill(-1);
+  const X = (d: number, t: number, slot: Slot): number => (t < 0 || t >= n ? -1 : xCol[(d * n + t) * NS + SLOT_INDEX[slot]]);
   const x: XVar[] = [];
   const unfilledCols: number[] = [];
   const hopeless: BuiltModel['hopeless'] = [];
   const pinned: BuiltModel['pinned'] = [];
   const minHours: number[] = new Array(D).fill(0);
+  /** hours of the regular shifts that can be filled */
   let totalHours = 0;
+  /** per doctor: hours as second doctor of the first shift that a resident can count on */
+  const seat: number[] = new Array(D).fill(0);
+  /** hours of second-doctor seats no resident takes: left for clinicians who are under the norm */
+  let freeSeats = 0;
+  /** A day's seat goes to the residents who can take it, in equal parts; otherwise it is free. */
+  const shareSeat = (takers: readonly DocCtx[]): void => {
+    const residents = takers.filter((dc) => dc.doc.type === 'resident');
+    if (residents.length === 0) freeSeats += SLOT_HOURS.s1b;
+    for (const dc of residents) seat[dc.i] += SLOT_HOURS.s1b / residents.length;
+  };
+
+  /** Doctors who may take the slot that day. */
+  const able = (t: number, slot: Slot): DocCtx[] => ctx.docs.filter((dc) => dc.active && !dc.absent[t] && !typeProblem(ctx, dc.doc.type, t, slot));
+  /** A locked assignment: a column fixed at 1 (none when the doctor is no longer on file). */
+  const lock = (t: number, slot: Slot, doctorId: string): DocCtx | undefined => {
+    pinned.push({ t, slot, doctorId });
+    const dc = ctx.byId.get(doctorId);
+    if (!dc) return undefined;
+    const col = b.col(1, 1, true);
+    xCol[(dc.i * n + t) * NS + SLOT_INDEX[slot]] = col;
+    x.push({ col, d: dc.i, t, slot });
+    minHours[dc.i] += SLOT_HOURS[slot];
+    return dc;
+  };
+  /** One free 0/1 column per candidate. */
+  const offer = (t: number, slot: Slot, docs: readonly DocCtx[], cost = 0): XVar[] => {
+    const cands: XVar[] = [];
+    for (const dc of docs) {
+      const col = b.bin(cost + rng() * WEIGHTS.noise);
+      xCol[(dc.i * n + t) * NS + SLOT_INDEX[slot]] = col;
+      cands.push({ col, d: dc.i, t, slot });
+    }
+    x.push(...cands);
+    return cands;
+  };
+  const ones = (cands: readonly XVar[]): Term[] => cands.map((c) => [c.col, 1] as const);
 
   for (const day of ctx.days) {
     const t = day.idx;
+    /** the first shift: locked, fillable (with its "stays empty" column) or beyond anyone */
+    let firstShift: 'locked' | 'none' | number = 'none';
+
+    // Regular shifts: exactly one doctor, or the slot stays empty.
     for (const slot of day.slots) {
-      const pinnedId = pinAt.get(t * 5 + SLOT_INDEX[slot]);
-      if (pinnedId !== undefined) {
-        pinned.push({ t, slot, doctorId: pinnedId });
-        const dc = ctx.byId.get(pinnedId);
-        if (dc) {
-          const col = b.col(1, 1, true);
-          xCol[(dc.i * n + t) * 5 + SLOT_INDEX[slot]] = col;
-          x.push({ col, d: dc.i, t, slot });
-          minHours[dc.i] += SLOT_HOURS[slot];
-          totalHours += SLOT_HOURS[slot];
-        }
+      if (slot === 's1b' || isOnCall(slot)) continue;
+      const pinnedTo = pinnedId(t, slot);
+      if (pinnedTo !== undefined) {
+        if (lock(t, slot, pinnedTo)) totalHours += SLOT_HOURS[slot];
+        if (slot === 's1') firstShift = 'locked';
         continue;
       }
-
-      const cands: XVar[] = [];
-      for (const dc of ctx.docs) {
-        if (!dc.active || dc.absent[t] || typeProblem(ctx, dc.doc.type, t, slot)) continue;
-        const col = b.bin(rng() * WEIGHTS.noise);
-        xCol[(dc.i * n + t) * 5 + SLOT_INDEX[slot]] = col;
-        cands.push({ col, d: dc.i, t, slot });
-      }
+      // A resident takes a shift only when somebody can be on call behind it.
+      const oc = onCallFor(slot);
+      const backed = oc === undefined || pinnedId(t, oc) !== undefined || able(t, oc).length > 0;
+      const cands = offer(t, slot, able(t, slot).filter((dc) => backed || dc.doc.type !== 'resident'));
       if (cands.length === 0) {
         hopeless.push({ t, slot });
         continue;
       }
-      x.push(...cands);
       totalHours += SLOT_HOURS[slot];
       if (cands.length === 1) minHours[cands[0].d] += SLOT_HOURS[slot];
       const u = b.col(0, 1);
       unfilledCols.push(u);
-      b.row([...cands.map((c) => [c.col, 1] as const), [u, 1]], 1, 1);
+      b.row([...ones(cands), [u, 1]], 1, 1);
+      if (slot === 's1') firstShift = u;
+    }
+
+    // The second doctor of the first shift: at most one, and only beside a first one.
+    if (day.slots.includes('s1b')) {
+      const pinnedTo = pinnedId(t, 's1b');
+      if (pinnedTo !== undefined) {
+        const dc = lock(t, 's1b', pinnedTo);
+        if (dc) shareSeat([dc]);
+        if (typeof firstShift === 'number') b.ruleLe([[firstShift, 1]], 0);
+      } else if (firstShift !== 'none') {
+        const cands = offer(t, 's1b', able(t, 's1b'));
+        if (cands.length > 0) {
+          shareSeat(cands.map((c) => ctx.docs[c.d]));
+          if (cands.length > 1) b.row(ones(cands), -Infinity, 1);
+          if (typeof firstShift === 'number') b.ruleLe([...ones(cands), [firstShift, 1]], 1);
+          // The seat is a resident's place first.
+          const residents = cands.filter((c) => ctx.docs[c.d].doc.type === 'resident');
+          if (residents.length > 0) b.row([...ones(residents), [b.col(0, 1, false, WEIGHTS.residentAway), 1]], 1, Infinity);
+        }
+      }
+    }
+
+    // On call: exactly when a resident holds the shift behind it.
+    for (const oc of ONCALL_SLOTS) {
+      const pinnedTo = pinnedId(t, oc);
+      if (pinnedTo !== undefined) {
+        lock(t, oc, pinnedTo);
+        continue;
+      }
+      const behind = supervisedBy(oc, day.rest);
+      const behindPinned = pinnedId(t, behind);
+      const lockedResident = behindPinned !== undefined && ctx.typeOf.get(behindPinned) === 'resident' ? 1 : 0;
+      const residents: Term[] = [];
+      if (behindPinned === undefined) {
+        for (const dc of ctx.docs) {
+          const c = dc.doc.type === 'resident' ? X(dc.i, t, behind) : -1;
+          if (c >= 0) residents.push([c, -1]);
+        }
+      }
+      if (lockedResident === 0 && residents.length === 0) continue;
+      const cands = offer(t, oc, able(t, oc), WEIGHTS.onCall);
+      if (cands.length === 0) {
+        // Only behind a locked resident: free residents are not offered a shift nobody can back.
+        hopeless.push({ t, slot: oc });
+        continue;
+      }
+      const u = b.col(0, 1);
+      unfilledCols.push(u);
+      b.row([...ones(cands), [u, 1], ...residents], lockedResident, lockedResident);
     }
   }
 
@@ -318,20 +466,30 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
         for (const v of dayVars) b.ruleLe([...base, [v, 1]], 1 - carried);
       }
 
-      // The cabinet and the first clinic shift run at the same time.
-      const cab = X(d, t, 'cab');
-      const s1 = X(d, t, 's1');
-      if (cab >= 0 && s1 >= 0) b.ruleLe([[cab, 1], [s1, 1]], 1);
+      // The cabinet and the first clinic shift (as its first or second doctor) run at the same time.
+      const morning = (['cab', 's1', 's1b'] as const).map((s) => X(d, t, s)).filter((c) => c >= 0);
+      if (morning.length > 1) b.ruleLe(morning.map((c) => [c, 1] as const), 1);
+
+      // Nobody is on call behind their own shift.
+      for (const oc of ONCALL_SLOTS) {
+        const call = X(d, t, oc);
+        const own = X(d, t, supervisedBy(oc, ctx.days[t].rest));
+        if (call >= 0 && own >= 0) b.ruleLe([[call, 1], [own, 1]], 1);
+      }
     }
 
     // The last night of the month against the first day of the next month.
     const lastNight = X(d, n - 1, 'night');
-    if (lastNight >= 0 && nextFirst && ALL_SLOTS.some((s) => nextFirst[s] === id)) b.ruleLe([[lastNight, 1]], 0);
+    if (lastNight >= 0 && nextFirst && WORK_SLOTS.some((s) => nextFirst[s] === id)) b.ruleLe([[lastNight, 1]], 0);
   }
 
   /* ---------------- rule 5: whole clinic weeks for full-time clinicians ---------------- */
 
-  /** per doctor: one column per week, 1 when the doctor holds clinic shifts that week */
+  /**
+   * per doctor: one column per week, 1 exactly when the doctor holds a clinic shift of
+   * their own that week. This is what the fair shares count: a week spent only as the
+   * second doctor of the first shift is not a clinic week.
+   */
   const weekCols: number[][] = ctx.docs.map(() => []);
 
   for (const wk of ctx.weeks) {
@@ -340,7 +498,7 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
     const carriedNight = (dc: DocCtx): boolean => prevLast?.night === dc.doc.id && wk.work.includes(0);
     const sides: BorderSide[] = [borderSide(ctx, wk.before, wk.work, carriedNight), borderSide(ctx, wk.after, wk.work, () => false)];
 
-    /** Days in the adjacent month's part of the week on which the clinician holds no clinic shift. */
+    /** Days in the adjacent month's part of the week on which the clinician is not in the clinic. */
     const missingOutside = (dc: DocCtx): number => {
       let count = 0;
       for (const side of sides) {
@@ -349,7 +507,7 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
             if (isAbsent(dc, num)) count++;
           } else {
             const a = neighborDay(ctx, num);
-            if (a?.s1 !== dc.doc.id && a?.s2 !== dc.doc.id) count++;
+            if (a?.s1 !== dc.doc.id && a?.s1b !== dc.doc.id && a?.s2 !== dc.doc.id) count++;
           }
         }
       }
@@ -382,17 +540,25 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
       const must = sides.some((side) => side.continuing.has(id));
       if (vars.length === 0 && !must) continue;
 
+      // blk: bound to the week (in the clinic on each of its workdays).
       const blk = b.bin();
-      weekCols[d].push(blk);
       for (const v of vars) b.row([[v, 1], [blk, -1]], -Infinity, 0);
+      // hold: 1 with a shift of their own in the week, 0 without – it has no room in between.
+      if (vars.length > 0) {
+        const hold = b.col(0, 1);
+        weekCols[d].push(hold);
+        for (const v of vars) b.row([[v, 1], [hold, -1]], -Infinity, 0);
+        b.row([...vars.map((v) => [v, 1] as const), [hold, -1]], 0, Infinity);
+      }
 
+      // Who holds a shift of the week is in the clinic on each of its workdays: on a shift
+      // of their own, or as the second doctor of the first shift (which binds nobody).
+      const present = (t: number): Term[] => [[X(d, t, 's1'), 1], [X(d, t, 's1b'), 1], [X(d, t, 's2'), 1], [blk, -1]];
       if (shared) {
-        for (const t of wk.work) {
-          b.row([[X(d, t, 's1'), 1], [X(d, t, 's2'), 1], [blk, -1], [b.col(0, 1, false, WEIGHTS.sharedDay), 1]], 0, Infinity);
-        }
+        for (const t of wk.work) b.row([...present(t), [b.col(0, 1, false, WEIGHTS.sharedDay), 1]], 0, Infinity);
         b.cost[blk] += WEIGHTS.sharedDay * missingOutside(dc);
       } else {
-        for (const t of wk.work) b.ruleGe([[X(d, t, 's1'), 1], [X(d, t, 's2'), 1], [blk, -1]], 0);
+        for (const t of wk.work) b.ruleGe(present(t), 0);
         for (const side of sides) {
           if (side.nums.length === 0) continue;
           if (side.holders === null) {
@@ -430,7 +596,15 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
 
   /* ---------------- objective terms ---------------- */
 
-  const targets = hourTargets(ctx, totalHours, minHours);
+  // A resident does not sit beside the clinician for more hours than the norm asks.
+  for (const dc of ctx.docs) {
+    const spare = seat[dc.i] - dc.norm;
+    if (spare > 0) {
+      seat[dc.i] = dc.norm;
+      freeSeats += spare;
+    }
+  }
+  const targets = hourTargets(ctx, totalHours, seat, freeSeats, minHours);
   const varsOf: XVar[][] = ctx.docs.map(() => []);
   for (const v of x) varsOf[v.d].push(v);
 
@@ -446,13 +620,15 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
     /** per day: a column that is 1 on a 12-hour day (cabinet or I, followed by II); -1 when impossible */
     const long: number[] = new Array(n).fill(-1);
     for (let t = 0; t < n; t++) {
-      // Twelve-hour days are allowed; for clinicians they are not preferred.
+      // Twelve-hour days are allowed; for clinicians and residents they are not preferred.
       const s2 = X(d, t, 's2');
-      const firsts = [X(d, t, 's1'), X(d, t, 'cab')].filter((c) => c >= 0);
+      const firsts = [X(d, t, 's1'), X(d, t, 's1b'), X(d, t, 'cab')].filter((c) => c >= 0);
       if (s2 >= 0 && firsts.length > 0) {
-        long[t] = b.col(0, 1, false, dc.doc.type === 'full' ? WEIGHTS.double : 0);
+        long[t] = b.col(0, 1, false, dc.doc.type === 'cabinet' ? 0 : WEIGHTS.double);
         for (const first of firsts) b.row([[first, 1], [s2, 1], [long[t], -1]], -Infinity, 1);
       }
+      const dup = dc.doc.type === 'full' ? X(d, t, 's1b') : -1;
+      if (s2 >= 0 && dup >= 0) b.row([[dup, 1], [s2, 1], [b.col(0, 1, false, WEIGHTS.doubleDuplicate), -1]], -Infinity, 1);
       // Day duties on two consecutive rest days.
       const day0 = X(d, t, 'day');
       const day1 = X(d, t + 1, 'day');
@@ -482,11 +658,44 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
       let known = 0;
       for (const num of [...wk.before, ...wk.after]) {
         const a = neighborDay(ctx, num);
-        if (a && a.s2 === dc.doc.id && (a.cab === dc.doc.id || a.s1 === dc.doc.id)) known++;
+        if (a && a.s2 === dc.doc.id && (a.cab === dc.doc.id || a.s1 === dc.doc.id || a.s1b === dc.doc.id)) known++;
       }
       if (cols.length + known < 5) continue;
       const run = b.col(0, 1, false, WEIGHTS.longWeek);
       b.row([...cols.map((c) => [c, 1] as const), [run, -1]], -Infinity, 4 - known);
+    }
+
+    // On call, and on a shift the next morning.
+    for (const oc of ONCALL_SLOTS) {
+      const weight = oc === 'ocn' ? WEIGHTS.callBeforeShift.night : WEIGHTS.callBeforeShift.day;
+      for (let t = 0; t < n; t++) {
+        const call = X(d, t, oc);
+        if (call < 0) continue;
+        if (t === n - 1) {
+          if (nextFirst && MORNING_SLOTS.some((s) => nextFirst[s] === dc.doc.id)) b.cost[call] += weight;
+          continue;
+        }
+        const morning = MORNING_SLOTS.map((s) => X(d, t + 1, s)).filter((c) => c >= 0);
+        if (morning.length === 0) continue;
+        const both = b.col(0, morning.length, false, weight);
+        b.row([[call, 1], ...morning.map((c) => [c, 1] as const), [both, -1]], -Infinity, 1);
+      }
+      // On call all day, then the night duty of the same evening.
+      if (oc === 'ocd') {
+        for (let t = 0; t < n; t++) {
+          const call = X(d, t, 'ocd');
+          const night = X(d, t, 'night');
+          if (call < 0 || night < 0) continue;
+          b.row([[call, 1], [night, 1], [b.col(0, 1, false, WEIGHTS.callBeforeShift.night), -1]], -Infinity, 1);
+        }
+      }
+      // The same after the last day of the previous month.
+      if (prevLast?.[oc] === dc.doc.id) {
+        for (const s of MORNING_SLOTS) {
+          const c = X(d, 0, s);
+          if (c >= 0) b.cost[c] += weight;
+        }
+      }
     }
 
     // A clinician covering the cabinet keeps it for consecutive days where possible.
@@ -516,14 +725,26 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
     }
   };
   const slotCols = (pick: (v: XVar) => boolean) => (dc: DocCtx): number[] => varsOf[dc.i].filter(pick).map((v) => v.col);
-  for (const type of ['full', 'half'] as const) {
+  for (const type of ['full', 'half', 'resident'] as const) {
     const group = ctx.docs.filter((dc) => dc.doc.type === type);
     fairShare(group, slotCols((v) => v.slot === 'night'), WEIGHTS.nights);
-    fairShare(group, slotCols((v) => ctx.days[v.t].rest), WEIGHTS.restDuties);
+    fairShare(group, slotCols((v) => ctx.days[v.t].rest && (v.slot === 'day' || v.slot === 'night')), WEIGHTS.restDuties);
     fairShare(group, slotCols((v) => v.slot === 'day'), WEIGHTS.dayDuties);
     // Nobody is left with night duties only: the clinic weeks are shared out too.
     if (type === 'full') fairShare(group, (dc) => weekCols[dc.i], WEIGHTS.clinicWeeks);
   }
+  // …and everybody takes at least one of them.
+  for (const dc of ctx.docs) {
+    if (!dc.active || dc.doc.type !== 'full' || weekCols[dc.i].length === 0) continue;
+    const none = b.col(0, 1, false, WEIGHTS.noClinicWeek);
+    b.row([...weekCols[dc.i].map((c) => [c, 1] as const), [none, 1]], 1, Infinity);
+  }
+  // Being on call is shared between those who can be.
+  fairShare(
+    ctx.docs.filter((dc) => dc.doc.type === 'full' || dc.doc.type === 'cabinet'),
+    slotCols((v) => isOnCall(v.slot)),
+    WEIGHTS.onCallShare,
+  );
 
   // Half-time doctors: day and night duties in the wanted proportion (2 : 5 by default).
   const mix = ctx.halfMix;

@@ -81,10 +81,13 @@ test('the solver follows the recommendations in an ordinarily staffed month', ()
     assert.deepEqual(advise(ctx, res.assignments).map((n) => n.message), [], name);
 
     const stats = computeStats(ctx, res.assignments);
+    // The shortest clinic week of the month (a week cut by the month's border or by a holiday).
+    const shortest = Math.min(...ctx.weeks.filter((wk) => wk.work.length > 0).map((wk) => wk.work.length));
     for (const dc of ctx.docs) {
       const st = stats.perDoctor.get(dc.doc.id)!;
-      // Every full-time clinician holds the clinic at least one week.
-      if (dc.doc.type === 'full') assert.ok(st.counts.s1 + st.counts.s2 >= 5, `${name}: ${dc.doc.id} has ${st.counts.s1 + st.counts.s2} clinic shifts`);
+      // Every full-time clinician holds the clinic at least one week. It may be a short
+      // one: the hours it leaves open are filled with duplicated first shifts.
+      if (dc.doc.type === 'full') assert.ok(st.counts.s1 + st.counts.s2 >= shortest, `${name}: ${dc.doc.id} has ${st.counts.s1 + st.counts.s2} clinic shifts`);
       // Half-time doctors get day duties too, roughly two for every five nights.
       if (dc.doc.type === 'half') {
         const total = st.counts.day + st.counts.night;
@@ -113,4 +116,28 @@ test('recommendations never cost a slot or a rule', () => {
   const ctx = buildContext(inp);
   assert.equal(res.unfilled, 0);
   assert.equal(validate(ctx, res.assignments).filter((v) => v.kind === 'error').length, 0);
+});
+
+test('on call before a morning shift is remarked, also across a month border', () => {
+  const inp = (): ScheduleInput => input(2027, 2, team(3, 1, 1, 1));
+  const onCall = (a: Assignments, extra: Partial<ScheduleInput> = {}): string[] =>
+    notes({ ...inp(), ...extra }, a)
+      .filter((n) => n.code === 'oncall-before-shift')
+      .map((n) => n.doctorId);
+  // On call at night, first shift in the morning.
+  assert.deepEqual(onCall(sched([['2027-02-01', 'night', 'R1'], ['2027-02-01', 'ocn', 'F1'], ['2027-02-02', 's1', 'F1']])), ['F1']);
+  // On call until 20:00, in the cabinet the next morning; on call on Friday, day duty on Saturday.
+  assert.deepEqual(onCall(sched([['2027-02-01', 's2', 'R1'], ['2027-02-01', 'ocd', 'K1'], ['2027-02-02', 'cab', 'K1']])), ['K1']);
+  assert.deepEqual(onCall(sched([['2027-02-05', 'night', 'R1'], ['2027-02-05', 'ocn', 'F2'], ['2027-02-06', 'day', 'F2']])), ['F2']);
+  // The second shift starts at 14:00 and a night duty at 20:00: no remark. A free day neither.
+  assert.deepEqual(onCall(sched([['2027-02-01', 'night', 'R1'], ['2027-02-01', 'ocn', 'F1'], ['2027-02-02', 's2', 'F1']])), []);
+  assert.deepEqual(onCall(sched([['2027-02-01', 'night', 'R1'], ['2027-02-01', 'ocn', 'F1'], ['2027-02-02', 'night', 'F1']])), []);
+  assert.deepEqual(onCall(sched([['2027-02-01', 'night', 'R1'], ['2027-02-01', 'ocn', 'F1']])), []);
+  // On call all day and on night duty from 20:00 the same evening: remarked as well.
+  assert.deepEqual(onCall(sched([['2027-02-06', 'day', 'R1'], ['2027-02-06', 'ocd', 'F2'], ['2027-02-06', 'night', 'F2']])), ['F2']);
+  // The morning of the same day does not count: the call comes afterwards.
+  assert.deepEqual(onCall(sched([['2027-02-01', 'cab', 'K1'], ['2027-02-01', 'night', 'R1'], ['2027-02-01', 'ocn', 'K1']])), []);
+  // Across the borders of the month.
+  assert.deepEqual(onCall(sched([['2027-02-28', 'night', 'R1'], ['2027-02-28', 'ocn', 'F3']]), { next: { '2027-03-01': { s1: 'F3' } } }), ['F3']);
+  assert.deepEqual(onCall(sched([['2027-02-01', 's1', 'F3']]), { prev: { '2027-01-31': { night: 'R1', ocn: 'F3' } } }), ['F3']);
 });

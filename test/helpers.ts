@@ -16,12 +16,13 @@ export function doc(id: string, type: DoctorType, vacations: DateRange[] = [], u
   return { id, name: `Д-р ${id}`, type, vacations, unavailable };
 }
 
-/** A typical team: `full` full-time clinicians F1…, `half` half-time H1…, `cabinet` cabinet doctors K1… */
-export function team(full: number, half: number, cabinet = 1): Doctor[] {
+/** A typical team: `full` full-time clinicians F1…, `half` half-time H1…, `cabinet` cabinet doctors K1…, `resident` residents R1… */
+export function team(full: number, half: number, cabinet = 1, resident = 0): Doctor[] {
   const out: Doctor[] = [];
   for (let i = 1; i <= cabinet; i++) out.push(doc(`K${i}`, 'cabinet'));
   for (let i = 1; i <= full; i++) out.push(doc(`F${i}`, 'full'));
   for (let i = 1; i <= half; i++) out.push(doc(`H${i}`, 'half'));
+  for (let i = 1; i <= resident; i++) out.push(doc(`R${i}`, 'resident'));
   return out;
 }
 

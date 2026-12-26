@@ -8,7 +8,7 @@
  */
 import type { Highs, HighsCallbackMap, Model } from 'highs';
 import type { Ctx, ScheduleInput } from '../core/context.ts';
-import { buildContext } from '../core/context.ts';
+import { buildContext, emptySlots } from '../core/context.ts';
 import type { BuiltModel, PinInput } from '../core/model.ts';
 import { SLACK_OPEN, buildModel } from '../core/model.ts';
 import type { Assignments } from '../core/types.ts';
@@ -44,7 +44,7 @@ export interface PhaseLog {
 export interface SolveResult {
   ok: boolean;
   assignments: Assignments;
-  /** slots that could not be filled */
+  /** slots that could not be filled: regular shifts, and on-call slots behind a resident */
   unfilled: number;
   /** rules had to be bent because locked assignments contradict them */
   relaxed: boolean;
@@ -55,13 +55,6 @@ export interface SolveResult {
   error?: string;
 }
 
-/**
- * How far above the proven bound (in objective units) a schedule may be for the
- * search to stop early when it no longer improves.
- */
-const STALL_MARGIN = 60;
-
-
 interface PhaseOptions {
   name: string;
   cost: Float64Array;
@@ -69,8 +62,6 @@ interface PhaseOptions {
   relGap: number;
   absGap: number;
   start?: Float64Array;
-  /** stop when no better schedule was found for this many seconds */
-  stall?: number;
   onImprove?: (solution: Float64Array, seconds: number) => void;
 }
 
@@ -93,7 +84,7 @@ function extract(ctx: Ctx, built: BuiltModel, solution: Float64Array): Assignmen
 
 function countUnfilled(ctx: Ctx, assignments: Assignments): number {
   let c = 0;
-  for (const day of ctx.days) for (const slot of day.slots) if (!assignments[day.date]?.[slot]) c++;
+  for (const day of ctx.days) c += emptySlots(ctx, day, assignments[day.date]).length;
   return c;
 }
 
@@ -163,25 +154,13 @@ export function solveSchedule(highs: Highs, req: SolveRequest, onProgress?: (p: 
         }
       }
 
-      // A supplied start is already an incumbent: the stall clock runs from the beginning.
-      let lastImprove = opts.start ? 0 : -1;
+      // The search runs until the schedule is proven best (within the tolerance) or the
+      // time is up. It is not cut short when it stops improving for a while: a better
+      // schedule often comes late, and the user can stop it by hand at any moment.
       const callbacks: HighsCallbackMap = {
         [CT.mipImprovingSolution]: (event) => {
-          const now = Number(event.data.running_time ?? 0);
-          lastImprove = now;
           const sol = event.data.mip_solution;
-          if (sol && opts.onImprove) opts.onImprove(sol, now);
-          return undefined;
-        },
-        [CT.mipInterrupt]: (event) => {
-          if (opts.stall === undefined || lastImprove < 0) return undefined;
-          const now = Number(event.data.running_time ?? 0);
-          if (now - lastImprove <= opts.stall) return undefined;
-          // Stop early only on a schedule that is already close to the proven bound;
-          // a poor one keeps the whole time limit.
-          const best = Number(event.data.mip_primal_bound);
-          const bound = Number(event.data.mip_dual_bound);
-          if (Number.isFinite(best) && Number.isFinite(bound) && best - bound <= Math.max(STALL_MARGIN, 2 * Math.abs(bound))) event.interrupt();
+          if (sol && opts.onImprove) opts.onImprove(sol, Number(event.data.running_time ?? 0));
           return undefined;
         },
       };
@@ -223,7 +202,6 @@ export function solveSchedule(highs: Highs, req: SolveRequest, onProgress?: (p: 
         relGap: 0.02,
         absGap: 0.5,
         start,
-        stall: Math.max(5, req.timeLimit / 3),
         onImprove: report,
       });
     const countPhase = (name: string, cost: Float64Array, start?: Float64Array): PhaseResult =>

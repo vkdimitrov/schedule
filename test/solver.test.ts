@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { advise } from '../src/core/advice.ts';
 import { buildContext } from '../src/core/context.ts';
 import type { ScheduleInput } from '../src/core/context.ts';
 import type { PinInput } from '../src/core/model.ts';
@@ -280,4 +281,123 @@ test('different seeds give different but equally valid schedules', () => {
   const b = solve(inp, [], 3, 2);
   assert.notDeepEqual(a.assignments, b.assignments);
   assert.equal(errorsOf(inp, a.assignments).length + errorsOf(inp, b.assignments).length, 0);
+});
+
+/* ---------------- residents, second doctors on the first shift, on call ---------------- */
+
+test('a resident works beside a clinician, and somebody is on call behind every other shift', () => {
+  const inp = input(2027, 2, team(3, 1, 1, 1));
+  const res = solve(inp, [], 8);
+  assert.equal(res.unfilled, 0);
+  assert.equal(res.relaxed, false);
+  const errs = errorsOf(inp, res.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+
+  const ctx = buildContext(inp);
+  let alone = 0;
+  for (const day of ctx.days) {
+    const a = res.assignments[day.date] ?? {};
+    assert.notEqual(a.s1, 'R1', `${day.date}: resident holds the first shift`);
+    assert.notEqual(a.cab, 'R1', `${day.date}: resident in the cabinet`);
+    if (a.s1b === 'R1') assert.match(a.s1 ?? '', /^F/, `${day.date}: resident beside a clinician`);
+    // On call exactly when the resident holds the shift, and by a doctor who may be.
+    for (const [shift, oc] of [[day.rest ? 'day' : 's2', 'ocd'], ['night', 'ocn']] as const) {
+      const needed = a[shift] === 'R1';
+      assert.equal(Boolean(a[oc]), needed, `${day.date} ${oc}`);
+      if (needed) {
+        alone++;
+        assert.match(a[oc]!, /^[FK]/, `${day.date} ${oc}`);
+      }
+    }
+  }
+  const stats = computeStats(ctx, res.assignments);
+  const r1 = stats.perDoctor.get('R1')!;
+  // Mostly first shifts; the rest only as far as the hours need it.
+  assert.ok(r1.counts.s1b >= 16, `first shifts ${r1.counts.s1b}`);
+  assert.ok(alone <= 5, `shifts with somebody on call: ${alone}`);
+  assert.ok(Math.abs(r1.hours - r1.norm) <= 24, `resident hours ${r1.hours}`);
+  // Being on call does not count as work.
+  const onCalls = [...stats.perDoctor.values()].reduce((s, st) => s + st.onCalls, 0);
+  assert.equal(onCalls, alone);
+  assert.equal(stats.filledSlots, stats.totalSlots);
+});
+
+test('clinicians under the norm get duplicated first shifts, and only then', () => {
+  // Six full-time clinicians share a month that would leave each of them far below 160 hours.
+  const many = input(2027, 2, team(6, 1));
+  const res = solve(many, [], 8);
+  assert.equal(res.unfilled, 0);
+  const errs = errorsOf(many, res.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+  const ctx = buildContext(many);
+  const stats = computeStats(ctx, res.assignments);
+  let duplicated = 0;
+  for (const day of ctx.days) {
+    const a = res.assignments[day.date] ?? {};
+    if (!a.s1b) continue;
+    duplicated++;
+    assert.match(a.s1b, /^F/, `${day.date}: a duplicated shift goes to a full-time clinician`);
+    assert.match(a.s1 ?? '', /^F/, day.date);
+    assert.notEqual(a.s1b, a.s1, day.date);
+  }
+  // Not enough seats for everybody to reach the norm: nearly all of the 20 are used.
+  assert.ok(duplicated >= 16, `duplicated shifts: ${duplicated}`);
+  for (const dc of ctx.docs) {
+    const st = stats.perDoctor.get(dc.doc.id)!;
+    if (dc.doc.type === 'full') assert.ok(st.hours <= dc.norm + 6, `${dc.doc.id}: ${st.hours} h`);
+    else assert.equal(st.counts.s1b, 0);
+  }
+
+  // Three clinicians have more than enough regular work: nobody is doubled.
+  const few = input(2027, 2, team(3, 1));
+  const lean = solve(few, [], 6);
+  assert.equal(lean.unfilled, 0);
+  for (const day of buildContext(few).days) assert.equal(lean.assignments[day.date]?.s1b, undefined, day.date);
+});
+
+test('a locked resident duty gets a doctor on call; with nobody able, the on-call slot is a gap', () => {
+  const inp = input(2027, 2, team(3, 1, 1, 1));
+  const pins: PinInput[] = [
+    { date: '2027-02-10', slot: 'night', doctorId: 'R1' },
+    { date: '2027-02-13', slot: 'day', doctorId: 'R1' },
+  ];
+  const res = solve(inp, pins, 6);
+  assert.equal(res.relaxed, false);
+  assert.equal(res.unfilled, 0);
+  assert.equal(res.assignments['2027-02-10'].night, 'R1');
+  assert.match(res.assignments['2027-02-10'].ocn ?? '', /^[FK]/);
+  assert.match(res.assignments['2027-02-13'].ocd ?? '', /^[FK]/);
+  const errs = errorsOf(inp, res.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+
+  // A locked on-call doctor is kept, and no second one is added.
+  const both = solve(inp, [...pins, { date: '2027-02-10', slot: 'ocn', doctorId: 'F2' }], 6);
+  assert.equal(both.assignments['2027-02-10'].ocn, 'F2');
+  assert.equal(both.relaxed, false);
+
+  // Half-time doctors and residents only: nobody may be on call.
+  const none = input(2027, 2, [...team(0, 3, 0, 1)]);
+  const stuck = solve(none, [{ date: '2027-02-06', slot: 'night', doctorId: 'R1' }]);
+  const ctx = buildContext(none);
+  const all = validate(ctx, stuck.assignments);
+  assert.equal(stuck.assignments['2027-02-06'].night, 'R1');
+  assert.equal(stuck.assignments['2027-02-06'].ocn, undefined);
+  assert.ok(all.some((v) => v.kind === 'gap' && v.cells[0]?.slot === 'ocn'));
+  assert.equal(all.filter((v) => v.kind === 'gap').length, stuck.unfilled);
+  // Without a doctor to be on call the resident is offered no duty at all.
+  for (const day of ctx.days) {
+    const a = stuck.assignments[day.date] ?? {};
+    if (day.date !== '2027-02-06') assert.ok(a.night !== 'R1' && a.day !== 'R1', day.date);
+  }
+});
+
+test('on call falls on doctors who are free the next morning, when there is a choice', () => {
+  const inp = input(2027, 2, team(4, 1, 1, 1));
+  const res = solve(inp, [], 8);
+  assert.equal(res.unfilled, 0);
+  const ctx = buildContext(inp);
+  const errs = errorsOf(inp, res.assignments);
+  assert.equal(errs.length, 0, messages(errs));
+  const before = advise(ctx, res.assignments).filter((n) => n.code === 'oncall-before-shift');
+  assert.deepEqual(before.map((n) => n.message), []);
 });

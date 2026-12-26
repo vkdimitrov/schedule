@@ -89,7 +89,7 @@ test('schedule edits: assign, lock, clear', () => {
   assert.deepEqual(kept.months[ym].assignments, {}, 'nothing locked, nothing kept');
   assert.deepEqual(clearMonth(data, ym, false).months[ym].assignments, {});
 
-  data = setMonthNorms(data, ym, { full: 168, half: 84, cabinet: 168 });
+  data = setMonthNorms(data, ym, { full: 168, half: 84, cabinet: 168, resident: 168 });
   assert.equal(scheduleInput(data, ym).norms.full, 168);
   assert.equal(scheduleInput(data, '2027-03').norms.full, 160);
 });
@@ -241,7 +241,8 @@ test('sanitising repairs or drops malformed data', () => {
   assert.deepEqual(clean.doctors[1], { id: 'b', name: '', type: 'full', vacations: [], unavailable: [] });
   assert.deepEqual(clean.months['2027-02'].assignments, { '2027-02-01': { s1: 'a' } });
   assert.deepEqual(clean.months['2027-02'].pins, { '2027-02-01': ['s1'] });
-  assert.deepEqual(clean.months['2027-02'].norms, { full: 160, half: 90, cabinet: 160 });
+  // The resident's norm is missing in data written before residents existed.
+  assert.deepEqual(clean.months['2027-02'].norms, { full: 160, half: 90, cabinet: 160, resident: 160 });
   assert.deepEqual(Object.keys(clean.months), ['2027-02']);
   assert.deepEqual(clean.dayOverrides, { '2027-02-03': 'holiday' });
   assert.equal(clean.settings.solveSeconds, 300);
@@ -327,21 +328,80 @@ test('the Excel export contains the grid, the days and the hours', async () => {
   // Георгиева (third row) is on vacation on the 8th.
   assert.equal(grid.getCell(7, 2).value, 'Георгиева');
   assert.equal(grid.getCell(7, 4 + 7).value, 'О');
-  // Hours add up to the month's total.
+  // Hours add up to the month's total, plus the duplicated first shifts.
   let hours = 0;
   for (let r = 5; r < 11; r++) hours += Number(grid.getCell(r, 4 + 28).value);
-  assert.equal(hours, 20 * 18 + 28 * 12 + 8 * 12);
+  const duplicated = Object.values(res.assignments).filter((day) => day.s1b).length;
+  assert.equal(hours, 20 * 18 + 28 * 12 + 8 * 12 + duplicated * 6);
+  // Nobody is on call in a team without residents: no column for it.
+  assert.equal(grid.getCell(3, 4 + 28 + 4).value, 'Почивни дни');
+  assert.equal(grid.getCell(3, 4 + 28 + 5).value, null);
 
   const days = wb.getWorksheet('По дни')!;
   assert.equal(days.getCell(2, 1).value, '01.02.2027');
   assert.equal(days.getCell(2, 2).value, 'понеделник');
   assert.equal(days.getCell(2, 3).value, 'Иванова');
-  assert.equal(days.getCell(2, 6).value, '—'); // no day duty on a workday
+  // Columns: cabinet, I, I – second doctor, II, day duty, night duty.
+  assert.match(String(days.getCell(1, 5).value), /^I смяна – втори лекар/);
+  assert.match(String(days.getCell(1, 8).value), /^Нощно дежурство/);
+  assert.equal(days.getCell(1, 9).value, null);
+  assert.equal(days.getCell(2, 7).value, '—'); // no day duty on a workday
   assert.equal(days.getCell(7, 3).value, '—'); // no cabinet on Saturday
   assert.equal(days.rowCount, 29);
 
   const hoursSheet = wb.getWorksheet('Часове')!;
   assert.equal(hoursSheet.getCell(2, 1).value, 'Иванова');
   assert.equal(hoursSheet.getCell(2, 3).value, 20);
-  assert.equal(hoursSheet.getCell(4, 11).value, 5);
+  assert.equal(hoursSheet.getCell(1, 12).value, 'Работни дни в отпуск');
+  assert.equal(hoursSheet.getCell(4, 12).value, 5);
+});
+
+test('the Excel export shows residents, second doctors and who is on call', async () => {
+  let data = emptyAppData();
+  const ids: Record<string, string> = {};
+  for (const [type, name] of [['cabinet', 'Иванова'], ['full', 'Петров'], ['full', 'Георгиева'], ['resident', 'Младенов']] as const) {
+    const res = addDoctor(data, type);
+    data = updateDoctor(res.data, res.id, { name });
+    ids[name] = res.id;
+  }
+  const ym = '2027-02';
+  // Monday: the resident beside Петров, then alone on the second shift with Георгиева on call.
+  data = setAssignment(data, ym, '2027-02-01', 's1', ids['Петров']);
+  data = setAssignment(data, ym, '2027-02-01', 's1b', ids['Младенов']);
+  data = setAssignment(data, ym, '2027-02-01', 's2', ids['Младенов']);
+  data = setAssignment(data, ym, '2027-02-01', 'ocd', ids['Георгиева']);
+  // Saturday night: the resident on duty, nobody on call yet.
+  data = setAssignment(data, ym, '2027-02-06', 'night', ids['Младенов']);
+  const input = scheduleInput(data, ym);
+  const assignments = data.months[ym].assignments;
+
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load((await buildWorkbook({ input, assignments })) as unknown as ArrayBuffer);
+
+  const grid = wb.getWorksheet('График')!;
+  assert.equal(grid.getCell(8, 2).value, 'Младенов');
+  assert.equal(grid.getCell(8, 3).value, 'специализант');
+  assert.equal(grid.getCell(8, 4).value, 'I²+II');
+  assert.equal(grid.getCell(7, 4).value, 'Рд');
+  // 12 hours on Monday and 12 on Saturday night; on call counts no hours but has its own column.
+  assert.equal(grid.getCell(8, 4 + 28).value, 24);
+  assert.equal(grid.getCell(7, 4 + 28).value, 0);
+  assert.equal(grid.getCell(3, 4 + 28 + 5).value, 'На разпол.');
+  assert.equal(grid.getCell(7, 4 + 28 + 5).value, 1);
+  // The missing on-call doctor of Saturday night is listed among the gaps.
+  assert.match(String(grid.getCell(9, 4 + 5).value), /Рн/);
+  assert.doesNotMatch(String(grid.getCell(9, 4).value), /Рд|Рн|I²/);
+
+  const days = wb.getWorksheet('По дни')!;
+  const header = (col: number): string => String(days.getCell(1, col).value).split('\n')[0];
+  assert.deepEqual([3, 4, 5, 6, 7, 8, 9, 10].map(header), ['Кабинет', 'I смяна', 'I смяна – втори лекар', 'II смяна', 'Дневно дежурство', 'Разположение – ден', 'Нощно дежурство', 'Разположение – нощ']);
+  assert.equal(days.getCell(2, 5).value, 'Младенов');
+  assert.equal(days.getCell(2, 8).value, 'Георгиева');
+  assert.equal(days.getCell(7, 9).value, 'Младенов');
+
+  const hoursSheet = wb.getWorksheet('Часове')!;
+  assert.equal(hoursSheet.getCell(1, 9).value, 'На разположение');
+  assert.equal(hoursSheet.getCell(4, 9).value, 1);
+  assert.equal(hoursSheet.getCell(5, 5).value, 1);
+  assert.equal(hoursSheet.getCell(5, 10).value, 24);
 });

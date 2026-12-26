@@ -26,7 +26,8 @@ if (!fs.existsSync(exportPath) || fs.statSync(exportPath).size < 5000) problems.
 try {
   const data = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
   const months = Object.values(data.months ?? {});
-  if (data.doctors?.length !== 7) problems.push(`expected 7 saved doctors, found ${data.doctors?.length}`);
+  if (data.doctors?.length !== 8) problems.push(`expected 8 saved doctors, found ${data.doctors?.length}`);
+  if (data.doctors?.[7]?.type !== 'resident') problems.push('the resident was not saved');
   if (months.length !== 1 || Object.keys(months[0].assignments).length < 28) problems.push('the generated month was not saved');
   else if (months[0].variantId !== 2 || months[0].variants?.length !== 1 || months[0].variants[0].id !== 1) problems.push('the two variants were not saved');
   if (data.doctors?.[6]?.unavailable?.join() !== '2031-03-04,2031-03-05,2031-03-06') problems.push('the "cannot work" period was not saved');

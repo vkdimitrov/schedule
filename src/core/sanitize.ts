@@ -8,7 +8,13 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 function norms(raw: unknown, fallback: Norms): Norms {
   if (!isObject(raw)) return { ...fallback };
   const num = (v: unknown, def: number): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 744 ? v : def);
-  return { full: num(raw.full, fallback.full), half: num(raw.half, fallback.half), cabinet: num(raw.cabinet, fallback.cabinet) };
+  return {
+    full: num(raw.full, fallback.full),
+    half: num(raw.half, fallback.half),
+    cabinet: num(raw.cabinet, fallback.cabinet),
+    // Missing in data written before residents existed.
+    resident: num(raw.resident, fallback.resident),
+  };
 }
 
 function doctor(raw: unknown, seen: Set<string>): Doctor | null {
@@ -16,7 +22,7 @@ function doctor(raw: unknown, seen: Set<string>): Doctor | null {
   const id = typeof raw.id === 'string' && raw.id ? raw.id : null;
   if (!id || seen.has(id)) return null;
   seen.add(id);
-  const type: DoctorType = raw.type === 'half' || raw.type === 'cabinet' ? raw.type : 'full';
+  const type: DoctorType = raw.type === 'half' || raw.type === 'cabinet' || raw.type === 'resident' ? raw.type : 'full';
   const vacations: DateRange[] = [];
   if (Array.isArray(raw.vacations)) {
     for (const r of raw.vacations) {

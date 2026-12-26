@@ -237,3 +237,112 @@ test('toggling single vacation days keeps ranges tidy', () => {
   r = toggleDayInRanges(r, numOf('2027-02-04'), false);
   assert.deepEqual(r, [{ from: '2027-02-03', to: '2027-02-03' }, { from: '2027-02-05', to: '2027-02-05' }]);
 });
+
+/* ---------------- second doctor of the first shift, residents, on call ---------------- */
+
+/** February 2027 with a resident: K1, F1–F3, H1, R1. */
+const febRes = (): ScheduleInput => input(2027, 2, team(3, 1, 1, 1));
+const gaps = (inp: ScheduleInput, a: Assignments): Violation[] => validate(buildContext(inp), a).filter((v) => v.kind === 'gap');
+/** Gaps of the given slot only. */
+const gapsOf = (inp: ScheduleInput, a: Assignments, slot: Slot): Violation[] => gaps(inp, a).filter((v) => v.cells[0]?.slot === slot);
+
+test('an empty second-doctor or on-call slot is not a gap', () => {
+  const all = validate(buildContext(febRes()), {});
+  assert.equal(all.filter((v) => v.kind === 'error').length, 0);
+  assert.equal(all.filter((v) => v.kind === 'gap').length, 20 * 4 + 8 * 2);
+});
+
+test('rule 12: the first shift may have a second doctor', () => {
+  // A full-time clinician beside another one: a duplicated shift.
+  assert.equal(errors(feb(), sched([['2027-02-01', 's1', 'F1'], ['2027-02-01', 's1b', 'F2'], ['2027-02-02', 's1', 'F1'], ['2027-02-03', 's1', 'F1'], ['2027-02-04', 's1', 'F1'], ['2027-02-05', 's1', 'F1']])).length, 0);
+  // Not a half-time doctor, not the cabinet doctor.
+  const half = errors(feb(), sched([['2027-02-01', 's1b', 'H1']]));
+  assert.ok(has(half, 'type', 'H1'));
+  assert.equal(half.find((v) => v.code === 'type')!.rule, 10);
+  assert.equal(errors(feb(), sched([['2027-02-01', 's1b', 'K1']])).find((v) => v.code === 'type')!.rule, 9);
+  // Not without a first doctor, and nobody twice on the same shift.
+  const alone = errors(feb(), sched([['2027-02-01', 's1b', 'F2']]));
+  assert.ok(has(alone, 'second-alone', 'F2'));
+  assert.equal(alone.find((v) => v.code === 'second-alone')!.rule, 12);
+  assert.ok(has(errors(feb(), sched([['2027-02-01', 's1', 'F1'], ['2027-02-01', 's1b', 'F1']])), 'overlap', 'F1'));
+  // The cabinet runs at the same time (F2 covers it while K1 is away).
+  const away = feb();
+  away.doctors.find((d) => d.id === 'K1')!.unavailable = ['2027-02-01'];
+  assert.ok(has(errors(away, sched([['2027-02-01', 'cab', 'F2'], ['2027-02-01', 's1b', 'F2']])), 'overlap', 'F2'));
+  // The rest rules hold for a duplicated shift as for any other.
+  assert.ok(has(errors(feb(), sched([['2027-02-01', 'night', 'F2'], ['2027-02-02', 's1b', 'F2']])), 'rest', 'F2'));
+});
+
+test('rule 5 and duplicated shifts: they bind nobody, but count as a day in the clinic', () => {
+  const week = (id: string, slot: Slot, skip?: string): Array<[string, Slot, string]> =>
+    ['2027-02-01', '2027-02-02', '2027-02-03', '2027-02-04', '2027-02-05'].filter((d) => d !== skip).map((d) => [d, slot, id] as [string, Slot, string]);
+  // F2 is second doctor on a single day: no clinic week starts for F2.
+  assert.equal(errors(feb(), sched([...week('F1', 's1'), ['2027-02-03', 's1b', 'F2']])).length, 0);
+  // F2 holds the second shift, except on Wednesday…
+  const broken = errors(feb(), sched([...week('F1', 's1'), ...week('F2', 's2', '2027-02-03')]));
+  assert.ok(has(broken, 'week-block', 'F2'));
+  // …unless F2 is in the clinic that day as the second doctor of the first shift.
+  assert.equal(errors(feb(), sched([...week('F1', 's1'), ...week('F2', 's2', '2027-02-03'), ['2027-02-03', 's1b', 'F2']])).filter((v) => v.code === 'week-block').length, 0);
+});
+
+test('rule 13: a resident is on the first shift only beside a clinician', () => {
+  const inp = febRes();
+  const alone = errors(inp, sched([['2027-02-01', 's1', 'R1']]));
+  assert.ok(has(alone, 'type', 'R1'));
+  assert.equal(alone.find((v) => v.code === 'type')!.rule, 13);
+  assert.ok(has(errors(inp, sched([['2027-02-01', 'cab', 'R1']])), 'type', 'R1'));
+  const noFirst = errors(inp, sched([['2027-02-01', 's1b', 'R1']]));
+  assert.ok(has(noFirst, 'second-alone', 'R1'));
+  assert.equal(noFirst.find((v) => v.code === 'second-alone')!.rule, 13);
+  // Beside F1, who holds the week: fine, and R1 is bound to nothing.
+  const week = ['2027-02-01', '2027-02-02', '2027-02-03', '2027-02-04', '2027-02-05'].map((d) => [d, 's1', 'F1'] as [string, Slot, string]);
+  assert.equal(errors(inp, sched([...week, ['2027-02-02', 's1b', 'R1']])).length, 0);
+  // The rest rules hold for a resident too.
+  assert.ok(has(errors(inp, sched([...week, ['2027-02-01', 'night', 'R1'], ['2027-02-02', 's1b', 'R1']])), 'rest', 'R1'));
+  assert.ok(has(errors(inp, sched([['2027-02-01', 'night', 'R1'], ['2027-02-02', 'night', 'R1']])), 'consecutive-nights', 'R1'));
+});
+
+test('rule 13: a resident on another shift needs somebody on call', () => {
+  const inp = febRes();
+  // Second shift on a workday, day duty on a Saturday, night duty: each asks for its own on-call slot.
+  for (const [date, slot, oc] of [['2027-02-01', 's2', 'ocd'], ['2027-02-06', 'day', 'ocd'], ['2027-02-06', 'night', 'ocn'], ['2027-02-02', 'night', 'ocn']] as Array<[string, Slot, Slot]>) {
+    const bare = sched([[date, slot, 'R1']]);
+    assert.equal(gapsOf(inp, bare, oc).length, 1, `${slot} on ${date} without ${oc}`);
+    assert.match(gapsOf(inp, bare, oc)[0].message, /специализант/);
+    assert.equal(gapsOf(inp, sched([[date, slot, 'R1'], [date, oc, 'F1']]), oc).length, 0, `${slot} on ${date} with ${oc}`);
+    assert.equal(errors(inp, sched([[date, slot, 'R1'], [date, oc, 'F1']])).length, 0);
+    // The other on-call slot of the day is not asked for.
+    assert.equal(gapsOf(inp, bare, oc === 'ocd' ? 'ocn' : 'ocd').length, 0);
+  }
+  // Behind a clinician nobody has to be on call.
+  assert.equal(gapsOf(inp, sched([['2027-02-06', 'night', 'F2']]), 'ocn').length, 0);
+});
+
+test('rule 14: who may be on call', () => {
+  const inp = febRes();
+  const night: Array<[string, Slot, string]> = [['2027-02-02', 'night', 'R1']];
+  for (const id of ['H1', 'R1']) {
+    const v = errors(inp, sched([...night.filter(() => id !== 'R1'), ['2027-02-02', 'ocn', id]]));
+    assert.ok(has(v, 'type', id), id);
+    assert.equal(v.find((e) => e.code === 'type')!.rule, 14);
+  }
+  // A full-time clinician and the cabinet doctor may – also on a weekday night, which K1 could not work.
+  assert.equal(errors(inp, sched([...night, ['2027-02-02', 'ocn', 'K1']])).length, 0);
+  assert.equal(errors(inp, sched([...night, ['2027-02-02', 'ocn', 'F1']])).length, 0);
+  // Not behind one's own shift…
+  const own = errors(inp, sched([['2027-02-06', 'day', 'F1'], ['2027-02-06', 'ocd', 'F1']]));
+  assert.ok(has(own, 'overlap', 'F1'));
+  assert.equal(own.find((e) => e.code === 'overlap')!.rule, 14);
+  assert.ok(has(errors(inp, sched([['2027-02-02', 'night', 'F1'], ['2027-02-02', 'ocn', 'F1']])), 'overlap', 'F1'));
+  // …but after a morning in the cabinet it is allowed, and so is one's own night duty right
+  // after a day on call (that one is a recommendation, see advice.test.ts).
+  assert.equal(errors(inp, sched([['2027-02-01', 'cab', 'K1'], ['2027-02-01', 's2', 'R1'], ['2027-02-01', 'ocd', 'K1']])).length, 0);
+  assert.equal(errors(inp, sched([['2027-02-06', 'day', 'R1'], ['2027-02-06', 'ocd', 'F1'], ['2027-02-06', 'night', 'F1']])).length, 0);
+  // Never during a vacation, on a weekend adjoining it, or on a day marked as unavailable.
+  const away = febRes();
+  away.doctors.find((d) => d.id === 'F1')!.vacations = [vac('2027-02-08', '2027-02-12')];
+  away.doctors.find((d) => d.id === 'F2')!.unavailable = ['2027-02-02'];
+  assert.ok(has(errors(away, sched([['2027-02-09', 'night', 'R1'], ['2027-02-09', 'ocn', 'F1']])), 'vacation', 'F1'));
+  assert.ok(has(errors(away, sched([['2027-02-06', 'night', 'R1'], ['2027-02-06', 'ocn', 'F1']])), 'protected-weekend', 'F1'));
+  assert.ok(has(errors(away, sched([...night, ['2027-02-02', 'ocn', 'F2']])), 'unavailable', 'F2'));
+});

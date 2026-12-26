@@ -27,6 +27,12 @@
   --cab-fg: #0b5d4b;
   --s1-bg: #dcebfe;
   --s1-fg: #1e40af;
+  --s1b-bg: #eef5ff;
+  --s1b-fg: #3b5fc4;
+  --oc-bg: #ffe4ec;
+  --oc-fg: #9d174d;
+  --ocn-bg: #f9c6d6;
+  --ocn-fg: #831843;
   --s2-bg: #e9e3ff;
   --s2-fg: #4c2a9e;
   --day-bg: #fdebc8;
@@ -744,6 +750,10 @@ table.grid {
   background: var(--surface-2);
 }
 
+.grid .stat:nth-last-child(8) {
+  right: calc(var(--stat-w) * 7);
+}
+
 .grid .stat:nth-last-child(7) {
   right: calc(var(--stat-w) * 6);
 }
@@ -877,6 +887,12 @@ table.grid {
   font-size: 10px;
 }
 
+/* Three in one day (e.g. cabinet, second shift and on call at night). */
+.cell .chip:first-child:nth-last-child(n + 3),
+.cell .chip:first-child:nth-last-child(n + 3) ~ .chip {
+  font-size: 9px;
+}
+
 .s-cab {
   background: var(--cab-bg);
   color: var(--cab-fg);
@@ -887,9 +903,28 @@ table.grid {
   color: var(--s1-fg);
 }
 
+.s-s1b {
+  background: var(--s1b-bg);
+  color: var(--s1b-fg);
+  box-shadow: inset 0 0 0 1px #c3d6f7;
+}
+
 .s-s2 {
   background: var(--s2-bg);
   color: var(--s2-fg);
+}
+
+/* On call: at home, not at work – lighter than a shift, with a dashed edge. */
+.s-ocd {
+  background: var(--oc-bg);
+  color: var(--oc-fg);
+  box-shadow: inset 0 0 0 1px #f3a9c1;
+}
+
+.s-ocn {
+  background: var(--ocn-bg);
+  color: var(--ocn-fg);
+  box-shadow: inset 0 0 0 1px #e58aa9;
 }
 
 .s-day {
@@ -970,11 +1005,17 @@ table.days {
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
+  /* Equal columns whatever the names in them: with the on-call columns there are eight. */
+  table-layout: fixed;
+}
+
+.days col.c-date {
+  width: 132px;
 }
 
 .days th,
 .days td {
-  padding: 4px 8px;
+  padding: 4px 6px;
   border-right: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   text-align: left;
@@ -1040,9 +1081,20 @@ table.days {
   padding: 0 4px;
 }
 
+.slot-view .who {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .slot-view .who.none {
   color: var(--danger);
   font-style: italic;
+}
+
+.slot-view .who.spare {
+  color: #c5ccd6;
 }
 
 .slot-view .lock {
@@ -1073,17 +1125,20 @@ table.days {
 .slot-edit {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 1px;
 }
 
 .slot-edit .select {
   flex: 1;
   min-width: 0;
   height: 28px;
+  /* Eight columns share the width when somebody may be on call: every pixel goes to the name. */
+  padding: 0 2px 0 6px;
 }
 
 .slot-edit .lock {
   flex: none;
+  width: 22px;
   color: var(--text-3);
 }
 

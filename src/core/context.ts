@@ -4,7 +4,7 @@
  */
 import { daysInMonth, dowOf, isRestDay, isValidIso, isoOf, numOf, officialHolidayName, weekStartOf, ymKey, ymdToNum } from './calendar.ts';
 import type { Assignments, DateRange, DayAssignment, DayOverride, Doctor, DoctorType, DutyMix, Norms, Slot } from './types.ts';
-import { DEFAULT_HALF_MIX, RESTDAY_SLOTS, WORKDAY_SLOTS } from './types.ts';
+import { DEFAULT_HALF_MIX, RESTDAY_SLOTS, WORKDAY_SLOTS, isOnCall, supervisedBy } from './types.ts';
 
 export interface ScheduleInput {
   year: number;
@@ -166,7 +166,7 @@ function protectedDays(vacRanges: ReadonlyArray<readonly [number, number]>, over
 }
 
 export function normFor(norms: Norms, type: DoctorType): number {
-  return type === 'full' ? norms.full : type === 'half' ? norms.half : norms.cabinet;
+  return norms[type];
 }
 
 /**
@@ -296,10 +296,13 @@ export type TypeProblem =
   | 's1-cabinet' // rule 9: cabinet doctor only takes cabinet + second shift
   | 's1-half' // rule 10
   | 's2-half' // rule 10
-  | 'night-cabinet'; // rule 7: cabinet doctor takes nights only on Saturday
+  | 'night-cabinet' // rule 7: cabinet doctor takes nights only on Saturday
+  | 'cab-resident' // rule 13: a resident does not work in the cabinet
+  | 's1-resident' // rule 13: a resident is on the first shift only as its second doctor
+  | 'oncall-type'; // rule 14: only a full-time clinician or the cabinet doctor is on call
 
 /**
- * Type-based eligibility of a doctor for a slot on day `t` (rules 6, 7, 9, 10, 11).
+ * Type-based eligibility of a doctor for a slot on day `t` (rules 6, 7, 9, 10, 11, 13, 14).
  * Returns undefined when allowed.
  */
 export function typeProblem(ctx: Ctx, type: DoctorType, t: number, slot: Slot): TypeProblem | undefined {
@@ -307,9 +310,13 @@ export function typeProblem(ctx: Ctx, type: DoctorType, t: number, slot: Slot): 
     case 'cab':
       if (type === 'cabinet') return undefined;
       if (type === 'half') return 'cab-half';
+      if (type === 'resident') return 'cab-resident';
       return ctx.cabCovered[t] ? 'cab-covered' : undefined;
     case 's1':
       if (type === 'full') return undefined;
+      return type === 'cabinet' ? 's1-cabinet' : type === 'half' ? 's1-half' : 's1-resident';
+    case 's1b':
+      if (type === 'full' || type === 'resident') return undefined;
       return type === 'cabinet' ? 's1-cabinet' : 's1-half';
     case 's2':
       return type === 'half' ? 's2-half' : undefined;
@@ -318,7 +325,44 @@ export function typeProblem(ctx: Ctx, type: DoctorType, t: number, slot: Slot): 
     case 'night':
       if (type === 'cabinet' && ctx.days[t].dow !== 5) return 'night-cabinet';
       return undefined;
+    case 'ocd':
+    case 'ocn':
+      return type === 'full' || type === 'cabinet' ? undefined : 'oncall-type';
   }
+}
+
+/**
+ * The slots of a day that have to be filled, given who holds what: every regular
+ * shift, and the on-call slot behind each shift that is held by a resident. The
+ * second doctor of the first shift is never required.
+ */
+export function requiredSlots(ctx: Ctx, day: DayInfo, a: DayAssignment | undefined): Slot[] {
+  const out: Slot[] = [];
+  for (const slot of day.slots) {
+    if (slot === 's1b') continue;
+    if (isOnCall(slot)) {
+      const id = a?.[supervisedBy(slot, day.rest)];
+      if (id && ctx.typeOf.get(id) === 'resident') out.push(slot);
+    } else {
+      out.push(slot);
+    }
+  }
+  return out;
+}
+
+/** The required slots of a day that nobody holds. */
+export function emptySlots(ctx: Ctx, day: DayInfo, a: DayAssignment | undefined): Slot[] {
+  return requiredSlots(ctx, day, a).filter((slot) => !a?.[slot]);
+}
+
+/** Whether the on-call slots matter for this schedule: there is a resident, or somebody is on call. */
+export function onCallInUse(ctx: Ctx, assignments: Assignments): boolean {
+  if (ctx.docs.some((dc) => dc.doc.type === 'resident')) return true;
+  for (const day of ctx.days) {
+    const a = assignments[day.date];
+    if (a && (a.ocd || a.ocn)) return true;
+  }
+  return false;
 }
 
 /** The assignment of a day of an adjacent month, if that month's schedule exists. */
@@ -341,8 +385,9 @@ export function borderWeekHolders(ctx: Ctx, nums: readonly number[]): Set<string
     if (!a) continue;
     for (const slot of ['s1', 's2'] as const) {
       const id = a[slot];
-      // Only full-time clinicians are bound to whole weeks: not the cabinet doctor's
-      // second shifts, and not a doctor who is no longer on file.
+      // Only full-time clinicians are bound to whole weeks: not the cabinet doctor's or a
+      // resident's second shifts, and not a doctor who is no longer on file. Being the
+      // second doctor of a first shift (s1b) does not make anyone a holder either.
       if (id && ctx.typeOf.get(id) === 'full') holders.add(id);
     }
   }

@@ -1,24 +1,51 @@
 /** Shared domain types. Everything here is plain data (JSON-serialisable). */
 
-/** full = клиницист на пълен щат, half = клиницист на половин щат, cabinet = кабинетен лекар */
-export type DoctorType = 'full' | 'half' | 'cabinet';
+/**
+ * full = клиницист на пълен щат, half = клиницист на половин щат, cabinet = кабинетен лекар,
+ * resident = специализант
+ */
+export type DoctorType = 'full' | 'half' | 'cabinet' | 'resident';
 
 /**
  * cab   = кабинет 08:00–14:00 (работни дни)
  * s1    = клиника, първа смяна 08:00–14:00 (работни дни)
+ * s1b   = втори лекар на първа смяна: специализант или дублирана смяна на клиницист (по избор)
  * s2    = клиника, втора смяна 14:00–20:00 (работни дни)
  * day   = дневно дежурство 08:00–20:00 (събота, неделя, празник)
  * night = нощно дежурство 20:00–08:00 (всеки ден)
+ * ocd   = на разположение през деня: зад специализант на втора смяна (14:00–20:00)
+ *         или на дневно дежурство (08:00–20:00)
+ * ocn   = на разположение през нощта: зад специализант на нощно дежурство (20:00–08:00)
  */
-export type Slot = 'cab' | 's1' | 's2' | 'day' | 'night';
+export type Slot = 'cab' | 's1' | 's1b' | 's2' | 'day' | 'ocd' | 'night' | 'ocn';
 
-export const ALL_SLOTS: readonly Slot[] = ['cab', 's1', 's2', 'day', 'night'];
-export const WORKDAY_SLOTS: readonly Slot[] = ['cab', 's1', 's2', 'night'];
-export const RESTDAY_SLOTS: readonly Slot[] = ['day', 'night'];
-/** Slots that happen during the day (everything except the night duty). */
-export const DAYTIME_SLOTS: readonly Slot[] = ['cab', 's1', 's2', 'day'];
+export const ALL_SLOTS: readonly Slot[] = ['cab', 's1', 's1b', 's2', 'day', 'ocd', 'night', 'ocn'];
+export const WORKDAY_SLOTS: readonly Slot[] = ['cab', 's1', 's1b', 's2', 'ocd', 'night', 'ocn'];
+export const RESTDAY_SLOTS: readonly Slot[] = ['day', 'ocd', 'night', 'ocn'];
+/** Shifts worked during the day (everything except the night duty and being on call). */
+export const DAYTIME_SLOTS: readonly Slot[] = ['cab', 's1', 's1b', 's2', 'day'];
+/** Shifts that start at 08:00. */
+export const MORNING_SLOTS: readonly Slot[] = ['cab', 's1', 's1b', 'day'];
+/** Everything that is work: counted in hours and bound by the rest rules. */
+export const WORK_SLOTS: readonly Slot[] = [...DAYTIME_SLOTS, 'night'];
+/** At home, to be called in when the resident on duty needs help. Not counted in hours. */
+export const ONCALL_SLOTS: readonly OnCallSlot[] = ['ocd', 'ocn'];
+export type OnCallSlot = 'ocd' | 'ocn';
 
-export const SLOT_HOURS: Readonly<Record<Slot, number>> = { cab: 6, s1: 6, s2: 6, day: 12, night: 12 };
+export const isOnCall = (slot: Slot): slot is OnCallSlot => slot === 'ocd' || slot === 'ocn';
+
+/** The shift an on-call doctor stands behind: `rest` = Saturday, Sunday or holiday. */
+export function supervisedBy(slot: OnCallSlot, rest: boolean): Slot {
+  return slot === 'ocn' ? 'night' : rest ? 'day' : 's2';
+}
+
+/** The on-call slot that goes with a shift when a resident takes it; undefined for the others. */
+export function onCallFor(slot: Slot): OnCallSlot | undefined {
+  return slot === 'night' ? 'ocn' : slot === 's2' || slot === 'day' ? 'ocd' : undefined;
+}
+
+/** Hours counted towards the norm. Being on call is not working time. */
+export const SLOT_HOURS: Readonly<Record<Slot, number>> = { cab: 6, s1: 6, s1b: 6, s2: 6, day: 12, ocd: 0, night: 12, ocn: 0 };
 
 /** Inclusive range of ISO dates (YYYY-MM-DD). */
 export interface DateRange {
@@ -44,9 +71,10 @@ export interface Norms {
   full: number;
   half: number;
   cabinet: number;
+  resident: number;
 }
 
-export const DEFAULT_NORMS: Norms = { full: 160, half: 80, cabinet: 160 };
+export const DEFAULT_NORMS: Norms = { full: 160, half: 80, cabinet: 160, resident: 160 };
 
 /** slot -> doctor id (null/missing = unfilled) */
 export type DayAssignment = Partial<Record<Slot, string | null>>;

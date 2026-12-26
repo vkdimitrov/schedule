@@ -33,7 +33,8 @@ function run(name: string, inp: ScheduleInput): void {
         const a = res.assignments[ctx.days[t].date] ?? {};
         const s1 = a.s1 === dc.doc.id;
         const s2 = a.s2 === dc.doc.id;
-        if (s1 && s2) doubles++;
+        // A duplicated first shift before one's own second shift is a 12-hour day too.
+        if ((s1 || a.s1b === dc.doc.id) && s2) doubles++;
         if (s1 || s2) kinds.add(`${s1 ? 'I' : ''}${s2 ? 'II' : ''}`);
       }
       if (kinds.size > 1) mixedWeeks++;

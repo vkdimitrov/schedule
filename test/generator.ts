@@ -7,10 +7,10 @@
  */
 import { daysInMonth, isoOf, ymdToNum } from '../src/core/calendar.ts';
 import type { Ctx, DocCtx, ScheduleInput } from '../src/core/context.ts';
-import { isAbsent, typeProblem } from '../src/core/context.ts';
+import { emptySlots, isAbsent, typeProblem } from '../src/core/context.ts';
 import type { PinInput } from '../src/core/model.ts';
-import type { Assignments, DayOverride, Slot } from '../src/core/types.ts';
-import { DAYTIME_SLOTS, DEFAULT_NORMS } from '../src/core/types.ts';
+import type { Assignments, DayOverride, OnCallSlot, Slot } from '../src/core/types.ts';
+import { DAYTIME_SLOTS, DEFAULT_NORMS, onCallFor } from '../src/core/types.ts';
 import type { Violation } from '../src/core/validate.ts';
 import { doc } from './helpers.ts';
 
@@ -24,9 +24,14 @@ export function randomInstance(rng: Rng): ScheduleInput {
   const first = ymdToNum(year, month, 1);
   const n = daysInMonth(year, month);
 
-  const counts = { cabinet: rng() < 0.08 ? 0 : rng() < 0.1 ? 2 : 1, full: int(rng, 2, 7), half: int(rng, 0, 3) };
+  const counts = {
+    cabinet: rng() < 0.08 ? 0 : rng() < 0.1 ? 2 : 1,
+    full: int(rng, 2, 7),
+    half: int(rng, 0, 3),
+    resident: rng() < 0.5 ? 0 : int(rng, 1, 2),
+  };
   const doctors = [];
-  for (const [type, prefix] of [['cabinet', 'K'], ['full', 'F'], ['half', 'H']] as const) {
+  for (const [type, prefix] of [['cabinet', 'K'], ['full', 'F'], ['half', 'H'], ['resident', 'R']] as const) {
     for (let i = 1; i <= counts[type]; i++) {
       const d = doc(`${prefix}${i}`, type);
       if (rng() < 0.4) {
@@ -61,6 +66,21 @@ export function randomValidSchedule(ctx: Ctx, rng: Rng, emptyProb: number): Assi
   const active = ctx.docs.filter((dc) => dc.active);
   const fulls = active.filter((dc) => dc.doc.type === 'full');
   const cabs = active.filter((dc) => dc.doc.type === 'cabinet');
+  const residents = active.filter((dc) => dc.doc.type === 'resident');
+
+  /**
+   * Gives a shift to a resident, with a doctor on call behind it. Returns false (and
+   * changes nothing) when nobody can be on call.
+   */
+  const withOnCall = (t: number, slot: Slot, resident: DocCtx): boolean => {
+    const oc = onCallFor(slot) as OnCallSlot;
+    const c = active.filter((dc) => !dc.absent[t] && !typeProblem(ctx, dc.doc.type, t, oc));
+    if (c.length === 0) return false;
+    set(t, slot, resident);
+    // Now and then the on-call slot is left open: a gap, not a broken rule.
+    if (rng() >= emptyProb) set(t, oc, pick(c));
+    return true;
+  };
 
   // 1. Clinic weeks: one or two full-time clinicians hold the whole week.
   for (const wk of ctx.weeks) {
@@ -75,21 +95,37 @@ export function randomValidSchedule(ctx: Ctx, rng: Rng, emptyProb: number): Assi
       const second = pick(others);
       for (const t of wk.work) {
         const swap = rng() < 0.5;
-        set(t, 's1', swap ? second : first);
-        set(t, 's2', swap ? first : second);
+        const [one, two] = swap ? [second, first] : [first, second];
+        set(t, 's1', one);
+        // Now and then a resident takes the second shift; its holder stays in the
+        // clinic that day as the second doctor of the first shift.
+        const res = residents.filter((dc) => !dc.absent[t]);
+        if (res.length > 0 && rng() < 0.2 && withOnCall(t, 's2', pick(res))) set(t, 's1b', two);
+        else set(t, 's2', two);
       }
     } else {
       // Alone in the clinic: at least one shift a day, sometimes both.
       for (const t of wk.work) {
         const r = rng();
-        if (r < 0.5) set(t, 's1', first);
-        else if (r < 0.7) set(t, 's2', first);
+        const res = residents.filter((dc) => !dc.absent[t]);
+        if (r < 0.5) {
+          set(t, 's1', first);
+          if (res.length > 0 && rng() < 0.3) withOnCall(t, 's2', pick(res));
+        } else if (r < 0.7) set(t, 's2', first);
         else {
           set(t, 's1', first);
           set(t, 's2', first);
         }
       }
     }
+  }
+
+  // 1b. A second doctor on some first shifts: a resident, or a clinician with a duplicated shift.
+  for (const day of ctx.days) {
+    const t = day.idx;
+    if (day.rest || !get(t, 's1') || get(t, 's1b') || rng() < 0.5) continue;
+    const c = [...residents, ...fulls].filter((dc) => !dc.absent[t] && get(t, 's1') !== dc.doc.id);
+    if (c.length > 0) set(t, 's1b', pick(c));
   }
 
   // 2. The cabinet: the cabinet doctor, or a clinician when the cabinet doctor is away.
@@ -100,23 +136,30 @@ export function randomValidSchedule(ctx: Ctx, rng: Rng, emptyProb: number): Assi
       const c = cabs.filter((dc) => !dc.absent[t]);
       if (rng() >= emptyProb) set(t, 'cab', pick(c));
     } else {
-      const c = fulls.filter((dc) => !dc.absent[t] && get(t, 's1') !== dc.doc.id);
+      const c = fulls.filter((dc) => !dc.absent[t] && get(t, 's1') !== dc.doc.id && get(t, 's1b') !== dc.doc.id);
       if (c.length > 0 && rng() >= emptyProb) set(t, 'cab', pick(c));
     }
-    // A free second shift may go to a cabinet doctor.
+    // A free second shift may go to a cabinet doctor, or to a resident with somebody on call.
     if (!get(t, 's2')) {
       const c = cabs.filter((dc) => !dc.absent[t]);
-      if (c.length > 0 && rng() < 0.6) set(t, 's2', pick(c));
+      const res = residents.filter((dc) => !dc.absent[t]);
+      if (res.length > 0 && rng() < 0.3) withOnCall(t, 's2', pick(res));
+      else if (c.length > 0 && rng() < 0.6) set(t, 's2', pick(c));
     }
   }
 
   // 3. Duties, day by day.
   const daytime = (dc: DocCtx, t: number): boolean => DAYTIME_SLOTS.some((s) => get(t, s) === dc.doc.id);
+  /** A duty goes to the picked doctor; behind a resident somebody has to be on call. */
+  const give = (t: number, slot: Slot, dc: DocCtx): void => {
+    if (dc.doc.type !== 'resident') set(t, slot, dc);
+    else withOnCall(t, slot, dc);
+  };
   for (const day of ctx.days) {
     const t = day.idx;
     if (day.rest) {
       const c = active.filter((dc) => !dc.absent[t] && !typeProblem(ctx, dc.doc.type, t, 'day') && get(t - 1, 'night') !== dc.doc.id);
-      if (c.length > 0 && rng() >= emptyProb) set(t, 'day', pick(c));
+      if (c.length > 0 && rng() >= emptyProb) give(t, 'day', pick(c));
     }
     const c = active.filter(
       (dc) =>
@@ -126,7 +169,7 @@ export function randomValidSchedule(ctx: Ctx, rng: Rng, emptyProb: number): Assi
         !daytime(dc, t) &&
         !daytime(dc, t + 1),
     );
-    if (c.length > 0 && rng() >= emptyProb) set(t, 'night', pick(c));
+    if (c.length > 0 && rng() >= emptyProb) give(t, 'night', pick(c));
   }
 
   return a;
@@ -175,6 +218,6 @@ export function pinsOf(a: Assignments): PinInput[] {
 
 export function countGaps(ctx: Ctx, a: Assignments): number {
   let c = 0;
-  for (const day of ctx.days) for (const slot of day.slots) if (!a[day.date]?.[slot]) c++;
+  for (const day of ctx.days) c += emptySlots(ctx, day, a[day.date]).length;
   return c;
 }

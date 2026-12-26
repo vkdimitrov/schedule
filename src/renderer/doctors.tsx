@@ -215,6 +215,9 @@ export function DoctorsPage({ store }: { store: AppStore }) {
           <button class="btn" onClick={() => add('cabinet')}>
             <Icon name="plus" /> Кабинетен лекар
           </button>
+          <button class="btn" onClick={() => add('resident')}>
+            <Icon name="plus" /> Специализант
+          </button>
           <div class="spacer" />
           <button class="btn icon" title="Отмени (Ctrl+Z)" aria-label="Отмени" disabled={!store.canUndo} onClick={store.undo}>
             <Icon name="undo" />

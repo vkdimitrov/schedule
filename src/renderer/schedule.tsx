@@ -4,12 +4,12 @@ import type { Advice } from '../core/advice.ts';
 import { advise } from '../core/advice.ts';
 import { DOW_LONG, DOW_SHORT, MONTH_NAMES, fmtShort, isRestDay, numOf, parseYm } from '../core/calendar.ts';
 import type { Ctx, DayInfo, DocCtx } from '../core/context.ts';
-import { buildContext, referencedDoctorIds, typeProblem } from '../core/context.ts';
-import { SLOT_CODE, SLOT_NAME, SLOT_TIME, TYPE_GROUP, TYPE_ORDER } from '../core/labels.ts';
+import { buildContext, emptySlots, onCallInUse, referencedDoctorIds, typeProblem } from '../core/context.ts';
+import { SLOT_CODE, SLOT_NAME, TYPE_GROUP, TYPE_ORDER, slotTime } from '../core/labels.ts';
 import type { ScheduleStats } from '../core/stats.ts';
 import { computeStats } from '../core/stats.ts';
 import type { Assignments, MonthData, Norms, Slot } from '../core/types.ts';
-import { ALL_SLOTS, MAX_VARIANTS } from '../core/types.ts';
+import { ALL_SLOTS, MAX_VARIANTS, isOnCall } from '../core/types.ts';
 import type { Violation } from '../core/validate.ts';
 import { validate } from '../core/validate.ts';
 import type { GenerateOutcome } from '../shared/api.ts';
@@ -26,7 +26,7 @@ const cls = (...parts: Array<string | false | null | undefined>): string => part
 
 const fmtHours = (v: number): string => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
 
-/** Number of statistic columns at the right of the grid. */
+/** Number of statistic columns at the right of the grid; one more when somebody may be on call. */
 const STAT_COLUMNS = 7;
 
 function todayIso(): string {
@@ -60,6 +60,8 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
   const violations = useMemo(() => validate(ctx, month.assignments), [ctx, month.assignments]);
   const advice = useMemo(() => advise(ctx, month.assignments), [ctx, month.assignments]);
   const stats = useMemo(() => computeStats(ctx, month.assignments), [ctx, month.assignments]);
+  /** The on-call slots are shown only where they can matter: with a resident in the team. */
+  const onCall = useMemo(() => onCallInUse(ctx, month.assignments), [ctx, month.assignments]);
 
   const [view, setView] = useState<'grid' | 'days'>('grid');
   const [sel, setSel] = useState<Selection>(null);
@@ -281,6 +283,7 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
           errorKeys={errorKeys}
           flash={flash?.keys}
           editable={editing}
+          onCall={onCall}
           selected={selCell ? `${selCell.docId}|${selCell.t}` : sel?.kind === 'day' ? `day|${sel.t}` : undefined}
           onCell={(dc, day, anchor) => (editing ? setSel({ kind: 'cell', docId: dc.doc.id, t: day.idx, anchor }) : readOnlyHint())}
           onDay={(day, anchor) => (editing ? setSel({ kind: 'day', t: day.idx, anchor }) : readOnlyHint())}
@@ -292,6 +295,7 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
           errorKeys={errorKeys}
           flash={flash?.keys}
           editable={editing}
+          onCall={onCall}
           store={store}
           ym={ym}
           onDay={(day, anchor) => (editing ? setSel({ kind: 'day', t: day.idx, anchor }) : readOnlyHint())}
@@ -310,7 +314,7 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
       )}
 
       {selCell && selDoc && (
-        <CellPopover ctx={ctx} month={month} dc={selDoc} day={ctx.days[selCell.t]} anchor={selCell.anchor} violations={violations} store={store} ym={ym} onClose={closeSel} />
+        <CellPopover ctx={ctx} month={month} dc={selDoc} day={ctx.days[selCell.t]} anchor={selCell.anchor} violations={violations} onCall={onCall} store={store} ym={ym} onClose={closeSel} />
       )}
       {sel?.kind === 'day' && <DayPopover ctx={ctx} month={month} day={ctx.days[sel.t]} anchor={sel.anchor} store={store} ym={ym} onClose={closeSel} />}
       {sel?.kind === 'locks' && (
@@ -432,7 +436,8 @@ function InfoBar({ ctx, stats, month, errors, assigned, store, ym, defaults }: {
         <NormField label="пълен щат" value={norms.full} onChange={(v) => setNorm('full', v)} />
         <NormField label="половин щат" value={norms.half} onChange={(v) => setNorm('half', v)} />
         <NormField label="кабинет" value={norms.cabinet} onChange={(v) => setNorm('cabinet', v)} />
-        {month.norms && (norms.full !== defaults.full || norms.half !== defaults.half || norms.cabinet !== defaults.cabinet) && (
+        {ctx.docs.some((dc) => dc.doc.type === 'resident') && <NormField label="специализант" value={norms.resident} onChange={(v) => setNorm('resident', v)} />}
+        {month.norms && (norms.full !== defaults.full || norms.half !== defaults.half || norms.cabinet !== defaults.cabinet || norms.resident !== defaults.resident) && (
           <button class="linkish" onClick={() => store.update((d) => setMonthNorms(d, ym, undefined))}>
             по подразбиране
           </button>
@@ -441,7 +446,7 @@ function InfoBar({ ctx, stats, month, errors, assigned, store, ym, defaults }: {
       <span title="Работни дни в месеца и часове при 8-часов работен ден">
         Работни дни: <strong>{ctx.workdays}</strong> ({ctx.workdays * 8} ч.)
       </span>
-      <span title="Часовете на всички слотове в месеца спрямо сбора от нормите на лекарите">
+      <span title="Часовете на всички смени и дежурства в месеца (без втори лекар на I смяна и без разположение) спрямо сбора от нормите на лекарите">
         За покриване: <strong>{stats.totalHours} ч.</strong> · по норма: <strong>{fmtHours(stats.totalNorm)} ч.</strong>
       </span>
     </div>
@@ -540,6 +545,8 @@ interface GridProps {
   flash?: Set<string>;
   selected?: string;
   editable: boolean;
+  /** show the on-call column */
+  onCall: boolean;
   onCell: (dc: DocCtx, day: DayInfo, anchor: AnchorRect) => void;
   onDay: (day: DayInfo, anchor: AnchorRect) => void;
 }
@@ -560,21 +567,23 @@ function DayHeadCell({ day, today, selected, onDay }: { day: DayInfo; today: str
   );
 }
 
-function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCell, onDay }: GridProps) {
+function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCall, onCell, onDay }: GridProps) {
   const today = todayIso();
   const empty = countAssigned(month) === 0;
   const groups = TYPE_ORDER.map((type) => ({ type, docs: ctx.docs.filter((dc) => dc.doc.type === type) })).filter((g) => g.docs.length > 0);
-  const anyGap = ctx.days.some((day) => day.slots.some((s) => !month.assignments[day.date]?.[s]));
+  const gapsOf = (day: DayInfo): Slot[] => emptySlots(ctx, day, month.assignments[day.date]);
+  const anyGap = ctx.days.some((day) => gapsOf(day).length > 0);
+  const statColumns = STAT_COLUMNS + (onCall ? 1 : 0);
 
   return (
     <div class="grid-wrap">
-      <table class={cls('grid', !editable && 'readonly')} style={{ minWidth: `${200 + ctx.n * 26 + STAT_COLUMNS * 54}px` }}>
+      <table class={cls('grid', !editable && 'readonly')} style={{ minWidth: `${200 + ctx.n * 26 + statColumns * 54}px` }}>
         <colgroup>
           <col class="c-name" />
           {ctx.days.map(() => (
             <col class="c-day" />
           ))}
-          {Array.from({ length: STAT_COLUMNS }, () => (
+          {Array.from({ length: statColumns }, () => (
             <col class="c-stat" />
           ))}
         </colgroup>
@@ -593,7 +602,7 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCell,
             <th class="stat" title="Часове над (+) или под (−) нормата">
               +/−
             </th>
-            <th class="stat" title="Дневни смени в работни дни: кабинет, I и II смяна">
+            <th class="stat" title="Дневни смени в работни дни: кабинет, I смяна (и като втори лекар) и II смяна">
               Смени
             </th>
             <th class="stat" title="Дневни дежурства (събота, неделя, празник)">
@@ -605,6 +614,11 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCell,
             <th class="stat" title="Дежурства – дневни и нощни – в събота, неделя и на празник">
               Почивни
             </th>
+            {onCall && (
+              <th class="stat" title="Колко пъти лекарят е на разположение зад специализант – през деня или през нощта. Не се брои в часовете.">
+                Разп.
+              </th>
+            )}
           </tr>
         </thead>
         <tbody>
@@ -612,7 +626,7 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCell,
             <>
               <tr class="group">
                 <td class="name">{TYPE_GROUP[g.type]}</td>
-                <td colSpan={ctx.n + STAT_COLUMNS} />
+                <td colSpan={ctx.n + statColumns} />
               </tr>
               {g.docs.map((dc) => {
                 const id = dc.doc.id;
@@ -632,7 +646,7 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCell,
                       const key = `${id}|${t}`;
                       const label =
                         mine.length > 0
-                          ? mine.map((s) => `${SLOT_NAME[s]} ${SLOT_TIME[s]}`).join(' + ')
+                          ? mine.map((s) => `${SLOT_NAME[s]} ${slotTime(s, day.rest)}`).join(' + ')
                           : dc.vac[t]
                             ? 'Отпуск'
                             : dc.off[t]
@@ -683,10 +697,11 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCell,
                         <td class="stat muted">–</td>
                       </>
                     )}
-                    <td class="stat">{st.counts.cab + st.counts.s1 + st.counts.s2}</td>
+                    <td class="stat">{st.counts.cab + st.counts.s1 + st.counts.s1b + st.counts.s2}</td>
                     <td class="stat">{st.counts.day}</td>
                     <td class="stat">{st.nights}</td>
                     <td class="stat">{st.restDuties}</td>
+                    {onCall && <td class="stat">{st.onCalls}</td>}
                   </tr>
                 );
               })}
@@ -696,7 +711,7 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCell,
             <tr class="gaps">
               <td class="name">{anyGap ? 'Незапълнени' : <span class="all-filled">Всичко е запълнено</span>}</td>
               {ctx.days.map((day) => {
-                const missing = day.slots.filter((s) => !month.assignments[day.date]?.[s]);
+                const missing = gapsOf(day);
                 return (
                   <td class={day.rest ? 'rest' : ''} data-key={`gap|${day.idx}`} title={missing.length > 0 ? `${dayTitle(day)}\nНезапълнено: ${missing.map((s) => SLOT_NAME[s]).join(', ')}` : undefined}>
                     {missing.map((s) => (
@@ -705,7 +720,7 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCell,
                   </td>
                 );
               })}
-              <td class="stat first" colSpan={STAT_COLUMNS} />
+              <td class="stat first" colSpan={statColumns} />
             </tr>
           )}
         </tbody>
@@ -725,19 +740,21 @@ interface CellPopoverProps {
   day: DayInfo;
   anchor: AnchorRect;
   violations: Violation[];
+  /** offer the on-call slots */
+  onCall: boolean;
   store: AppStore;
   ym: string;
   onClose: () => void;
 }
 
-function CellPopover({ ctx, month, dc, day, anchor, violations, store, ym, onClose }: CellPopoverProps) {
+function CellPopover({ ctx, month, dc, day, anchor, violations, onCall, store, ym, onClose }: CellPopoverProps) {
   const id = dc.doc.id;
   const date = day.date;
   const t = day.idx;
   const current = month.assignments[date] ?? {};
   const known = useMemo(() => new Set(violations.filter((v) => v.kind === 'error').map((v) => v.message)), [violations]);
 
-  const options = day.slots.map((slot) => {
+  const options = day.slots.filter((slot) => onCall || !isOnCall(slot) || current[slot] === id).map((slot) => {
     const holder = current[slot] ?? null;
     const mine = holder === id;
     // What the rule checker would say after this click.
@@ -765,7 +782,7 @@ function CellPopover({ ctx, month, dc, day, anchor, violations, store, ym, onClo
             <span class={`chip s-${o.slot}`}>{SLOT_CODE[o.slot]}</span>
             <span class="label">
               {SLOT_NAME[o.slot]}
-              <small>{SLOT_TIME[o.slot]}</small>
+              <small>{slotTime(o.slot, day.rest)}</small>
             </span>
             <span class="state">{o.mine ? '✓ назначен' : o.holder ? `сега: ${ctx.byId.get(o.holder)?.doc.name || '—'}` : 'свободно'}</span>
             {o.hint && (
@@ -868,22 +885,31 @@ interface DayTableProps {
   errorKeys: Set<string>;
   flash?: Set<string>;
   editable: boolean;
+  /** show the on-call columns */
+  onCall: boolean;
   store: AppStore;
   ym: string;
   onDay: GridProps['onDay'];
 }
 
-function DayTable({ ctx, month, errorKeys, flash, editable, store, ym, onDay }: DayTableProps) {
+function DayTable({ ctx, month, errorKeys, flash, editable, onCall, store, ym, onDay }: DayTableProps) {
+  const columns = ALL_SLOTS.filter((s) => onCall || !isOnCall(s));
   return (
     <div class="grid-wrap">
-      <table class={cls('days', !editable && 'readonly')}>
+      <table class={cls('days', !editable && 'readonly')} style={{ minWidth: `${132 + columns.length * 156}px` }}>
+        <colgroup>
+          <col class="c-date" />
+          {columns.map(() => (
+            <col />
+          ))}
+        </colgroup>
         <thead>
           <tr>
             <th>Дата</th>
-            {ALL_SLOTS.map((s) => (
-              <th>
+            {columns.map((s) => (
+              <th title={isOnCall(s) ? 'Лекар на разположение, когато смяната е дадена на специализант' : s === 's1b' ? 'По избор: специализант или клиницист, който допълва часовете си' : undefined}>
                 {SLOT_NAME[s]}
-                <small>{SLOT_TIME[s]}</small>
+                <small>{slotTime(s)}</small>
               </th>
             ))}
           </tr>
@@ -900,18 +926,20 @@ function DayTable({ ctx, month, errorKeys, flash, editable, store, ym, onDay }: 
                   {day.holidayName ? ' ★' : ''}
                 </span>
               </td>
-              {ALL_SLOTS.map((slot) => {
+              {columns.map((slot) => {
                 if (!day.slots.includes(slot)) return <td class="na">—</td>;
                 const key = `${day.idx}|${slot}`;
                 const id = month.assignments[day.date]?.[slot] ?? '';
                 const pinned = isPinned(month, day.date, slot);
-                const cellClass = cls(!id && 'gap', errorKeys.has(key) && 'error', flash?.has(key) && 'flash');
+                // An empty second-doctor or on-call slot is a gap only when it is needed.
+                const needed = emptySlots(ctx, day, month.assignments[day.date]).includes(slot);
+                const cellClass = cls(needed && 'gap', errorKeys.has(key) && 'error', flash?.has(key) && 'flash');
 
                 if (!editable) {
                   return (
                     <td class={cellClass} data-key={key}>
                       <div class="slot-view">
-                        <span class={id ? 'who' : 'who none'}>{id ? (ctx.byId.get(id)?.doc.name || (ctx.byId.has(id) ? 'без име' : '(изтрит лекар)')) : 'незапълнено'}</span>
+                        <span class={id ? 'who' : needed ? 'who none' : 'who spare'}>{id ? (ctx.byId.get(id)?.doc.name || (ctx.byId.has(id) ? 'без име' : '(изтрит лекар)')) : needed ? 'незапълнено' : '–'}</span>
                         {pinned && (
                           <span class="lock on" title="Заключено">
                             <Icon name="lock" size={13} />
@@ -941,7 +969,7 @@ function DayTable({ ctx, month, errorKeys, flash, editable, store, ym, onDay }: 
                           store.update((d) => setAssignment(d, ym, day.date, slot, value || null));
                         }}
                       >
-                        <option value="">— незапълнено —</option>
+                        <option value="">{needed || (slot !== 's1b' && !isOnCall(slot)) ? '— незапълнено —' : '— няма —'}</option>
                         {id && !ctx.byId.has(id) && <option value={id}>(изтрит лекар)</option>}
                         {eligible.map((dc) => (
                           <option value={dc.doc.id}>{dc.doc.name || 'без име'}</option>

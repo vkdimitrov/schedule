@@ -7,7 +7,7 @@ import { fmtShort } from './calendar.ts';
 import type { Ctx } from './context.ts';
 import { neighborDay } from './context.ts';
 import type { Assignments, DayAssignment, Slot } from './types.ts';
-import { DAYTIME_SLOTS } from './types.ts';
+import { DAYTIME_SLOTS, MORNING_SLOTS, ONCALL_SLOTS } from './types.ts';
 
 export type AdviceCode =
   /** day duties on two consecutive rest days */
@@ -15,7 +15,9 @@ export type AdviceCode =
   /** five 12-hour days in a row (cabinet + II or I + II for a whole week) */
   | 'long-week'
   /** a clinician with night duties only */
-  | 'only-nights';
+  | 'only-nights'
+  /** on call, and on a shift right afterwards: the next morning, or the night duty of the same evening */
+  | 'oncall-before-shift';
 
 export interface Advice {
   code: AdviceCode;
@@ -28,9 +30,9 @@ export interface Advice {
 /** Night duties in a month from which "night duties only" is worth a remark. */
 const ONLY_NIGHTS_FROM = 3;
 
-function longDay(a: DayAssignment | undefined, id: string): 'cab' | 's1' | null {
+function longDay(a: DayAssignment | undefined, id: string): 'cab' | 's1' | 's1b' | null {
   if (!a || a.s2 !== id) return null;
-  return a.cab === id ? 'cab' : a.s1 === id ? 's1' : null;
+  return a.cab === id ? 'cab' : a.s1 === id ? 's1' : a.s1b === id ? 's1b' : null;
 }
 
 export function advise(ctx: Ctx, assignments: Assignments): Advice[] {
@@ -83,6 +85,33 @@ export function advise(ctx: Ctx, assignments: Assignments): Advice[] {
       });
     }
 
+    // On call, and at work again the next morning.
+    const onCallBefore = (num: number, mine: Slot[], morning: Slot[], t: number | null, tNext: number | null): void => {
+      if (mine.length === 0 || morning.length === 0) return;
+      out.push({
+        code: 'oncall-before-shift',
+        doctorId: id,
+        cells: [...(t !== null ? mine.map((slot) => ({ t, slot })) : []), ...(tNext !== null ? morning.map((slot) => ({ t: tNext, slot })) : [])],
+        message: `${name}: на разположение на ${fmtShort(num)}, а на следващата сутрин (${fmtShort(num + 1)}) е на смяна.`,
+      });
+    };
+    const onCallOf = (a: DayAssignment | undefined): Slot[] => ONCALL_SLOTS.filter((s) => a?.[s] === id);
+    const morningOf = (a: DayAssignment | undefined): Slot[] => MORNING_SLOTS.filter((s) => a?.[s] === id);
+    onCallBefore(ctx.firstNum - 1, onCallOf(prevLast), morningOf(at(0)), null, 0);
+    for (let t = 0; t < n; t++) {
+      const last = t === n - 1;
+      onCallBefore(ctx.days[t].num, onCallOf(at(t)), morningOf(last ? nextFirst : at(t + 1)), t, last ? null : t + 1);
+      // On call until 20:00, and on night duty from 20:00.
+      if (at(t)?.ocd === id && at(t)?.night === id) {
+        out.push({
+          code: 'oncall-before-shift',
+          doctorId: id,
+          cells: [{ t, slot: 'ocd' }, { t, slot: 'night' }],
+          message: `${name}: на разположение през деня на ${fmtShort(ctx.days[t].num)} и веднага след това на нощно дежурство.`,
+        });
+      }
+    }
+
     // Night duties only.
     if (!dc.active || dc.doc.type === 'cabinet') continue;
     if (dc.doc.type === 'half' && ctx.halfMix.day === 0) continue;
@@ -99,7 +128,7 @@ export function advise(ctx: Ctx, assignments: Assignments): Advice[] {
         code: 'only-nights',
         doctorId: id,
         cells: nights.map((t) => ({ t, slot: 'night' as Slot })),
-        message: `${name}: само нощни дежурства този месец (${nights.length}), без ${dc.doc.type === 'full' ? 'дневни смени' : 'дневни дежурства'}.`,
+        message: `${name}: само нощни дежурства този месец (${nights.length}), без ${dc.doc.type === 'half' ? 'дневни дежурства' : 'дневни смени'}.`,
       });
     }
   }

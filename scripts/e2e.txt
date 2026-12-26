@@ -29,8 +29,11 @@ type Д-р Николов
 click-text Клиницист – половин щат
 sleep 200
 type Д-р Колев
+click-text Специализант
 sleep 200
-expect .tab.active | 7
+type Д-р Младенов
+sleep 200
+expect .tab.active | 8
 
 # --- a period in which a doctor cannot work, entered next to the vacations
 click .doc-row >> nth=6 >> button:has-text("Не може")
@@ -49,6 +52,9 @@ gone .overlay
 expect .toast | всички слотове са запълнени
 expect .infobar | Правилата са спазени
 expect tr.gaps | Всичко е запълнено
+# the resident sits beside a clinician on the first shift; the on-call column is there
+expect table.grid tr:has-text("Д-р Младенов") | I²
+expect table.grid thead | Разп.
 ss e2e-1-generated
 
 # --- nothing changes until editing is switched on
@@ -78,6 +84,18 @@ click .popover .check:has-text("Не може")
 expect .popover .check.on | Не може на тази дата
 press Escape
 press Control+z
+
+# --- a resident on duty needs somebody on call (columns: date, cabinet, I, I second, II, day duty, on call, night, on call)
+click-text По дни
+expect table.days thead | Разположение – нощ
+select table.days tbody tr.rest >> nth=0 >> td:nth-child(7) select | 
+select table.days tbody tr.rest >> nth=0 >> td:nth-child(6) select | Д-р Младенов
+expect .problems | Незапълнено: разположение през деня
+ss e2e-2b-oncall-missing
+select table.days tbody tr.rest >> nth=0 >> td:nth-child(7) select | Д-р Петров
+absent .problem.gap
+click-text По лекари
+expect table.grid tr:has-text("Д-р Петров") | Рд
 click-text Край на редактирането
 absent .edit-banner
 
@@ -108,4 +126,5 @@ expect .settings | Дежурства на лекарите на половин 
 expect .settings | Резервно копие
 click-text Правила
 expect .help | Няма поредни нощни дежурства
+expect .help | На разположение е клиницист на пълен щат или кабинетният лекар
 expect .help | Препоръки, които се следват

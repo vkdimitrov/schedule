@@ -1,12 +1,12 @@
 /** Excel (.xlsx) export of a monthly schedule. */
 import ExcelJS from 'exceljs';
 import { DOW_LONG, DOW_SHORT, MONTH_NAMES, fmtFull } from '../core/calendar.ts';
-import { buildContext, referencedDoctorIds } from '../core/context.ts';
+import { buildContext, emptySlots, onCallInUse, referencedDoctorIds } from '../core/context.ts';
 import type { Ctx, DocCtx } from '../core/context.ts';
-import { SLOT_CODE, SLOT_NAME, SLOT_NAME_LC, SLOT_TIME, TYPE_ORDER, TYPE_SHORT, VACATION_CODE } from '../core/labels.ts';
+import { SLOT_CODE, SLOT_NAME, SLOT_NAME_LC, TYPE_ORDER, TYPE_SHORT, VACATION_CODE, slotTime } from '../core/labels.ts';
 import { computeStats } from '../core/stats.ts';
 import type { Assignments, Slot } from '../core/types.ts';
-import { ALL_SLOTS } from '../core/types.ts';
+import { ALL_SLOTS, isOnCall } from '../core/types.ts';
 import type { ExportRequest } from '../shared/api.ts';
 
 const COLOR = {
@@ -25,18 +25,36 @@ const COLOR = {
 const SLOT_FILL: Readonly<Record<Slot, string>> = {
   cab: 'FFD9F2E9',
   s1: 'FFDCEBFE',
+  s1b: 'FFEEF5FF',
   s2: 'FFE9E3FF',
   day: 'FFFDEBC8',
+  ocd: 'FFFFE4EC',
   night: 'FF27324A',
+  ocn: 'FFF9C6D6',
 };
 
 const SLOT_TEXT: Readonly<Record<Slot, string>> = {
   cab: 'FF0B5D4B',
   s1: 'FF1E40AF',
+  s1b: 'FF3B5FC4',
   s2: 'FF4C2A9E',
   day: 'FF8A4B08',
+  ocd: 'FF9D174D',
   night: 'FFFFFFFF',
+  ocn: 'FF831843',
 };
+
+/** The slots shown as columns and in the legend: on call only where it is used. */
+function shownSlots(ctx: Ctx, a: Assignments): Slot[] {
+  const onCall = onCallInUse(ctx, a);
+  return ALL_SLOTS.filter((s) => onCall || !isOnCall(s));
+}
+
+function legendOf(slot: Slot): string {
+  if (slot === 'ocd') return `${SLOT_CODE.ocd} – на разположение през деня, зад специализант (II смяна 14:00–20:00, дневно дежурство 08:00–20:00)`;
+  if (slot === 'ocn') return `${SLOT_CODE.ocn} – на разположение през нощта, зад специализант (20:00–08:00)`;
+  return `${SLOT_CODE[slot]} – ${SLOT_NAME_LC[slot]} (${slotTime(slot)})`;
+}
 
 const FONT = 'Calibri';
 
@@ -80,7 +98,8 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
   const n = ctx.n;
   const firstDayCol = 4;
   const statCol = firstDayCol + n;
-  const statHeaders = ['Часове', 'Норма', 'Разлика', 'Нощни', 'Почивни дни'];
+  const onCall = onCallInUse(ctx, a);
+  const statHeaders = ['Часове', 'Норма', 'Разлика', 'Нощни', 'Почивни дни', ...(onCall ? ['На разпол.'] : [])];
   const lastCol = statCol + statHeaders.length - 1;
 
   const ws = wb.addWorksheet('График', {
@@ -99,7 +118,7 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
   ws.getColumn(2).width = 28;
   ws.getColumn(3).width = 13;
   for (let i = 0; i < n; i++) ws.getColumn(firstDayCol + i).width = 4.6;
-  for (let i = 0; i < statHeaders.length; i++) ws.getColumn(statCol + i).width = i === 4 ? 9.5 : 8.5;
+  for (let i = 0; i < statHeaders.length; i++) ws.getColumn(statCol + i).width = i >= 4 ? 9.5 : 8.5;
 
   ws.mergeCells(1, 1, 1, lastCol);
   const titleCell = ws.getCell(1, 1);
@@ -180,12 +199,13 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
     diff.numFmt = signedFormat(diff.value);
     plain(statCol + 3, st.nights);
     plain(statCol + 4, st.restDuties);
+    if (onCall) plain(statCol + 5, st.onCalls);
     ws.getRow(row).height = 18;
     row++;
   }
 
-  // Slots nobody holds.
-  const gapsPerDay = ctx.days.map((day) => day.slots.filter((s) => !a[day.date]?.[s]));
+  // Slots that have to be filled and that nobody holds.
+  const gapsPerDay = ctx.days.map((day) => emptySlots(ctx, day, a[day.date]));
   if (gapsPerDay.some((g) => g.length > 0)) {
     ws.mergeCells(row, 1, row, 3);
     const label = ws.getCell(row, 1);
@@ -209,15 +229,14 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
   }
 
   row++;
-  const legend = [
-    ...ALL_SLOTS.map((s) => `${SLOT_CODE[s]} – ${SLOT_NAME_LC[s]} (${SLOT_TIME[s]})`),
-    `${VACATION_CODE} – отпуск`,
-  ];
+  const legend = [...shownSlots(ctx, a).map(legendOf), `${VACATION_CODE} – отпуск`];
   ws.mergeCells(row, 1, row, lastCol);
   const lg = ws.getCell(row, 1);
   lg.value = `Легенда:  ${legend.join('   ·   ')}`;
   lg.font = { name: FONT, size: 9, color: { argb: COLOR.muted } };
-  lg.alignment = { horizontal: 'left', vertical: 'middle' };
+  lg.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+  // The legend is one merged line; give it a second one when it is long.
+  if (legend.length > 7) ws.getRow(row).height = 26;
   row++;
   ws.mergeCells(row, 1, row, lastCol);
   const note = ws.getCell(row, 1);
@@ -226,13 +245,13 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
 }
 
 function daySheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
+  const slots = shownSlots(ctx, a);
   const ws = wb.addWorksheet('По дни', {
     views: [{ state: 'frozen', ySplit: 1 }],
-    pageSetup: { orientation: 'portrait', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+    pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
   });
-  const slots: Slot[] = ['cab', 's1', 's2', 'day', 'night'];
-  const headers = ['Дата', 'Ден', ...slots.map((s) => `${SLOT_NAME[s]}\n${SLOT_TIME[s]}`)];
-  const widths = [12, 13, 24, 24, 24, 24, 24];
+  const headers = ['Дата', 'Ден', ...slots.map((s) => `${SLOT_NAME[s]}\n${slotTime(s)}`)];
+  const widths = [12, 13, ...slots.map(() => 22)];
   widths.forEach((w, i) => (ws.getColumn(i + 1).width = w));
 
   headers.forEach((h, i) => {
@@ -259,6 +278,7 @@ function daySheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
     base(1, fmtFull(day.num));
     const dow = base(2, DOW_LONG[day.dow]);
     if (day.holidayName) dow.note = day.holidayName;
+    const empty = emptySlots(ctx, day, a[day.date]);
     slots.forEach((slot, i) => {
       const exists = day.slots.includes(slot);
       const id = a[day.date]?.[slot];
@@ -266,7 +286,8 @@ function daySheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
       if (!exists) {
         c.alignment = { horizontal: 'center', vertical: 'middle' };
         c.font = { name: FONT, size: 10, color: { argb: 'FFB6BDC8' } };
-      } else if (!id) {
+      } else if (empty.includes(slot)) {
+        // A second doctor on the first shift, or on call behind nobody, may stay blank.
         fill(c, COLOR.gap);
       }
     });
@@ -275,8 +296,14 @@ function daySheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
 
 function hoursSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
   const ws = wb.addWorksheet('Часове', { views: [{ state: 'frozen', ySplit: 1 }] });
-  const headers = ['Лекар', 'Щат', 'Кабинет', 'I смяна', 'II смяна', 'Дневни дежурства', 'Нощни дежурства', 'Общо часове', 'Норма', 'Разлика', 'Работни дни в отпуск'];
-  const widths = [28, 14, 10, 10, 10, 12, 12, 12, 10, 10, 13];
+  const onCall = onCallInUse(ctx, a);
+  const headers = [
+    'Лекар', 'Щат', 'Кабинет', 'I смяна', 'I смяна – втори лекар', 'II смяна', 'Дневни дежурства', 'Нощни дежурства',
+    ...(onCall ? ['На разположение'] : []),
+    'Общо часове', 'Норма', 'Разлика', 'Работни дни в отпуск',
+  ];
+  const widths = headers.map((h, i) => (i === 0 ? 28 : i === 1 ? 14 : h.length > 9 ? 13 : 10));
+  const diffCol = headers.indexOf('Разлика');
   widths.forEach((w, i) => (ws.getColumn(i + 1).width = w));
   headers.forEach((h, i) => {
     const c = ws.getCell(1, i + 1);
@@ -297,9 +324,11 @@ function hoursSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
       TYPE_SHORT[dc.doc.type],
       st.counts.cab,
       st.counts.s1,
+      st.counts.s1b,
       st.counts.s2,
       st.counts.day,
       st.counts.night,
+      ...(onCall ? [st.onCalls] : []),
       st.hours,
       dc.active ? round1(st.norm) : '–',
       dc.active ? round1(st.diff) : '–',
@@ -311,7 +340,7 @@ function hoursSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
       c.font = { name: FONT, size: 10 };
       c.alignment = { horizontal: i === 0 ? 'left' : 'center', vertical: 'middle', indent: i === 0 ? 1 : 0 };
       c.border = BORDER;
-      if (i === 9) c.numFmt = signedFormat(v);
+      if (i === diffCol) c.numFmt = signedFormat(v);
     });
     r++;
   }

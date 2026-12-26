@@ -7,7 +7,7 @@
 //   click <css>             real mouse click on the first match
 //   click-text <text>       click the first button containing the text
 //   fill <css> | <value>    set an input's value
-//   select <css> | <value>  choose an option of a <select>
+//   select <css> | <value>  choose an option of a <select> ("<css> |" chooses the empty one)
 //   type <text>             type on the keyboard
 //   press <key>             press a key (Escape, Control+z, …)
 //   wait <css>              wait for an element (20 s)
@@ -50,7 +50,9 @@ console.log('launched:', page.url());
 
 const split = (arg) => {
   const i = arg.indexOf(' | ');
-  return i < 0 ? [arg, ''] : [arg.slice(0, i), arg.slice(i + 3)];
+  if (i >= 0) return [arg.slice(0, i), arg.slice(i + 3)];
+  // "<css> |" with nothing after it: an empty value (lines are trimmed).
+  return arg.endsWith(' |') ? [arg.slice(0, -2), ''] : [arg, ''];
 };
 
 const commands = {

@@ -14,13 +14,20 @@
  *  9 the cabinet doctor may take the cabinet and the second clinic shift on one day
  * 10 a half-time doctor takes only night duties on workdays
  * 11 a half-time doctor takes day and night duties on rest days
+ *
+ * Added later:
+ * 12 the first clinic shift may have a second doctor: a resident, or a full-time clinician
+ *    filling up their hours (a "duplicated" shift, on single days, outside rule 5)
+ * 13 a resident is on the first shift only beside a clinician; when a resident takes the
+ *    second shift, a night duty or a day duty, another doctor is on call
+ * 14 on call is a full-time clinician or the cabinet doctor, and not during their own shift
  */
 import { fmtShort, fmtWithDow } from './calendar.ts';
 import type { Ctx, DocCtx, TypeProblem } from './context.ts';
-import { borderWeekHolders, isAbsent, neighborDay, typeProblem } from './context.ts';
+import { borderWeekHolders, emptySlots, isAbsent, neighborDay, typeProblem } from './context.ts';
 import { SLOT_NAME, SLOT_NAME_LC } from './labels.ts';
 import type { Assignments, DayAssignment, Slot } from './types.ts';
-import { DAYTIME_SLOTS } from './types.ts';
+import { DAYTIME_SLOTS, ONCALL_SLOTS, isOnCall, supervisedBy } from './types.ts';
 
 export type ViolationCode =
   | 'unfilled'
@@ -30,13 +37,14 @@ export type ViolationCode =
   | 'protected-weekend'
   | 'unavailable'
   | 'overlap'
+  | 'second-alone'
   | 'consecutive-nights'
   | 'rest'
   | 'week-block';
 
 export interface Violation {
   code: ViolationCode;
-  /** the clinic's rule number (1–11), when the violation maps to one */
+  /** the clinic's rule number (1–14), when the violation maps to one */
   rule?: number;
   /** gap = an empty slot, error = a broken rule */
   kind: 'gap' | 'error';
@@ -53,6 +61,9 @@ const TYPE_RULE: Readonly<Record<TypeProblem, number>> = {
   's1-half': 10,
   's2-half': 10,
   'night-cabinet': 7,
+  'cab-resident': 13,
+  's1-resident': 13,
+  'oncall-type': 14,
 };
 
 function typeMessage(problem: TypeProblem, who: string, slot: Slot): string {
@@ -68,11 +79,23 @@ function typeMessage(problem: TypeProblem, who: string, slot: Slot): string {
       return `${who}: лекар на половин щат дава само нощни дежурства в делнични дни (${SLOT_NAME_LC[slot]}).`;
     case 'night-cabinet':
       return `${who}: кабинетният лекар дава нощно дежурство само в събота.`;
+    case 'cab-resident':
+      return `${who}: специализант не работи в кабинета.`;
+    case 's1-resident':
+      return `${who}: специализантът е на I смяна само като втори лекар, наред с клиницист.`;
+    case 'oncall-type':
+      return `${who}: на разположение може да бъде само клиницист на пълен щат или кабинетният лекар.`;
   }
 }
 
+/** Holds a clinic day shift of their own: this is what binds a clinician to the whole week. */
 function hasClinic(a: DayAssignment | undefined, id: string): boolean {
   return !!a && (a.s1 === id || a.s2 === id);
+}
+
+/** Is in the clinic that day, as the holder of a shift or as the second doctor of the first shift. */
+function inClinic(a: DayAssignment | undefined, id: string): boolean {
+  return !!a && (a.s1 === id || a.s1b === id || a.s2 === id);
 }
 
 export function validate(ctx: Ctx, assignments: Assignments): Violation[] {
@@ -85,10 +108,14 @@ export function validate(ctx: Ctx, assignments: Assignments): Violation[] {
     const a = assignments[day.date] ?? {};
     const t = day.idx;
     const when = fmtWithDow(day.num);
+    const missing = emptySlots(ctx, day, a);
     for (const slot of day.slots) {
       const id = a[slot];
       if (!id) {
-        out.push({ code: 'unfilled', kind: 'gap', cells: [{ t, slot }], message: `Незапълнено: ${SLOT_NAME_LC[slot]} на ${when}.` });
+        // The second doctor of the first shift is optional; on call is needed only behind a resident.
+        if (!missing.includes(slot)) continue;
+        const why = isOnCall(slot) ? ` (специализант на ${SLOT_NAME_LC[supervisedBy(slot, day.rest)]})` : '';
+        out.push({ code: 'unfilled', kind: 'gap', cells: [{ t, slot }], message: `Незапълнено: ${SLOT_NAME_LC[slot]} на ${when}${why}.` });
         continue;
       }
       const dc = ctx.byId.get(id);
@@ -119,6 +146,21 @@ export function validate(ctx: Ctx, assignments: Assignments): Violation[] {
         out.push({ code: 'unavailable', kind: 'error', doctorId: id, cells: [{ t, slot }], message: `${who}: ${SLOT_NAME_LC[slot]} в ден, отбелязан с „не може“.` });
       }
     }
+
+    // A second doctor needs a first one.
+    const second = a.s1b ? ctx.byId.get(a.s1b) : undefined;
+    if (second && !a.s1) {
+      const who = `${second.doc.name || 'Лекар без име'}, ${when}`;
+      const resident = second.doc.type === 'resident';
+      out.push({
+        code: 'second-alone',
+        rule: resident ? 13 : 12,
+        kind: 'error',
+        doctorId: second.doc.id,
+        cells: [{ t, slot: 's1b' }],
+        message: resident ? `${who}: специализантът е на I смяна само наред с клиницист, а I смяна не е дадена.` : `${who}: втори лекар на I смяна, а първи няма.`,
+      });
+    }
   }
 
   const prevLast = neighborDay(ctx, ctx.firstNum - 1);
@@ -132,17 +174,33 @@ export function validate(ctx: Ctx, assignments: Assignments): Violation[] {
     for (let t = 0; t < n; t++) {
       const slots = mine[t];
       const night = slots.includes('night');
-      const daytime = slots.filter((s) => s !== 'night');
+      const daytime = slots.filter((s) => DAYTIME_SLOTS.includes(s));
       const when = fmtWithDow(ctx.days[t].num);
 
-      if (slots.includes('cab') && slots.includes('s1')) {
+      // The cabinet and the first clinic shift (as its first or second doctor) run at the same time.
+      const morning = slots.filter((s) => s === 'cab' || s === 's1' || s === 's1b');
+      if (morning.length > 1) {
         out.push({
           code: 'overlap',
           kind: 'error',
           doctorId: id,
-          cells: [{ t, slot: 'cab' }, { t, slot: 's1' }],
-          message: `${name}, ${when}: едновременно в кабинета и на I смяна.`,
+          cells: morning.map((slot) => ({ t, slot })),
+          message: morning.includes('cab') ? `${name}, ${when}: едновременно в кабинета и на I смяна.` : `${name}, ${when}: записан е два пъти на I смяна – и като първи, и като втори лекар.`,
         });
+      }
+      // On call behind one's own shift.
+      for (const oc of ONCALL_SLOTS) {
+        const own = supervisedBy(oc, ctx.days[t].rest);
+        if (slots.includes(oc) && slots.includes(own)) {
+          out.push({
+            code: 'overlap',
+            rule: 14,
+            kind: 'error',
+            doctorId: id,
+            cells: [{ t, slot: oc }, { t, slot: own }],
+            message: `${name}, ${when}: на разположение по време на собствената си смяна (${SLOT_NAME_LC[own]}).`,
+          });
+        }
       }
       if (night && daytime.length > 0) {
         out.push({
@@ -224,7 +282,9 @@ function weekBlocks(ctx: Ctx, dc: DocCtx, mine: Slot[][], out: Violation[]): voi
     const without: number[] = [];
     for (const t of wk.work) {
       if (mine[t].includes('s1') || mine[t].includes('s2')) withShift.push(t);
-      else without.push(t);
+      // Being the second doctor of the first shift does not start a clinic week, but it
+      // does count as a day in the clinic for a clinician who holds the week.
+      else if (!mine[t].includes('s1b')) without.push(t);
     }
     // A weekend day marked as a workday counts as a clinic shift of the week, but is not required.
     for (const t of wk.extra) if (mine[t].includes('s1') || mine[t].includes('s2')) withShift.push(t);
@@ -236,8 +296,9 @@ function weekBlocks(ctx: Ctx, dc: DocCtx, mine: Slot[][], out: Violation[]): voi
       const known = borderWeekHolders(ctx, nums) !== null;
       for (const num of nums) {
         if (known) {
-          if (hasClinic(neighborDay(ctx, num), id)) outsideWith.push(num);
-          else outsideWithout.push(num);
+          const a = neighborDay(ctx, num);
+          if (hasClinic(a, id)) outsideWith.push(num);
+          else if (!inClinic(a, id)) outsideWithout.push(num);
         } else if (isAbsent(dc, num)) {
           // Nothing is scheduled there, but the doctor cannot work that day anyway.
           outsideWithout.push(num);
