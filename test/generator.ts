@@ -82,42 +82,30 @@ export function randomValidSchedule(ctx: Ctx, rng: Rng, emptyProb: number): Assi
     return true;
   };
 
-  // 1. Clinic weeks: one or two full-time clinicians hold the whole week.
+  // 1. The first shift: one full-time clinician holds it for the whole Monday–Friday week.
   for (const wk of ctx.weeks) {
     if (wk.work.length === 0) continue;
     const able = fulls.filter(
       (dc) => wk.work.every((t) => !dc.absent[t]) && [...wk.before, ...wk.after].every((num) => !isAbsent(dc, num)),
     );
     if (able.length === 0) continue;
-    const first = pick(able);
-    const others = able.filter((dc) => dc !== first);
-    if (others.length > 0 && rng() < 0.6) {
-      const second = pick(others);
-      for (const t of wk.work) {
-        const swap = rng() < 0.5;
-        const [one, two] = swap ? [second, first] : [first, second];
-        set(t, 's1', one);
-        // Now and then a resident takes the second shift; its holder stays in the
-        // clinic that day as the second doctor of the first shift.
-        const res = residents.filter((dc) => !dc.absent[t]);
-        if (res.length > 0 && rng() < 0.2 && withOnCall(t, 's2', pick(res))) set(t, 's1b', two);
-        else set(t, 's2', two);
-      }
-    } else {
-      // Alone in the clinic: at least one shift a day, sometimes both.
-      for (const t of wk.work) {
-        const r = rng();
-        const res = residents.filter((dc) => !dc.absent[t]);
-        if (r < 0.5) {
-          set(t, 's1', first);
-          if (res.length > 0 && rng() < 0.3) withOnCall(t, 's2', pick(res));
-        } else if (r < 0.7) set(t, 's2', first);
-        else {
-          set(t, 's1', first);
-          set(t, 's2', first);
-        }
-      }
-    }
+    const holder = pick(able);
+    for (const t of wk.work) set(t, 's1', holder);
+  }
+
+  // 1a. The second shift is free of weeks: any full-time clinician who is at work that day
+  // (the holder of the first shift too), or a resident with somebody on call. What stays
+  // open here may still go to the cabinet doctor below. A weekend day marked as a workday
+  // is a day of its own for the first shift as well.
+  for (const day of ctx.days) {
+    if (day.rest) continue;
+    const t = day.idx;
+    const here = fulls.filter((dc) => !dc.absent[t]);
+    if (day.dow >= 5 && here.length > 0 && rng() < 0.6) set(t, 's1', pick(here));
+    const res = residents.filter((dc) => !dc.absent[t]);
+    const r = rng();
+    if (r < 0.15 && res.length > 0) withOnCall(t, 's2', pick(res));
+    else if (r < 0.75 && here.length > 0) set(t, 's2', pick(here));
   }
 
   // 1b. A second doctor on some first shifts: a resident, or a clinician with a duplicated shift.

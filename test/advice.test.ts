@@ -81,13 +81,11 @@ test('the solver follows the recommendations in an ordinarily staffed month', ()
     assert.deepEqual(advise(ctx, res.assignments).map((n) => n.message), [], name);
 
     const stats = computeStats(ctx, res.assignments);
-    // The shortest clinic week of the month (a week cut by the month's border or by a holiday).
-    const shortest = Math.min(...ctx.weeks.filter((wk) => wk.work.length > 0).map((wk) => wk.work.length));
     for (const dc of ctx.docs) {
       const st = stats.perDoctor.get(dc.doc.id)!;
-      // Every full-time clinician holds the clinic at least one week. It may be a short
-      // one: the hours it leaves open are filled with duplicated first shifts.
-      if (dc.doc.type === 'full') assert.ok(st.counts.s1 + st.counts.s2 >= shortest, `${name}: ${dc.doc.id} has ${st.counts.s1 + st.counts.s2} clinic shifts`);
+      // Every full-time clinician takes clinic shifts of their own, first or second:
+      // duplicated first shifts and duties alone are not a turn in the clinic.
+      if (dc.doc.type === 'full') assert.ok(st.counts.s1 + st.counts.s2 >= 1, `${name}: ${dc.doc.id} has no clinic shift of their own`);
       // Half-time doctors get day duties too, roughly two for every five nights.
       if (dc.doc.type === 'half') {
         const total = st.counts.day + st.counts.night;

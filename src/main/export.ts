@@ -4,6 +4,8 @@ import { DOW_LONG, DOW_SHORT, MONTH_NAMES, fmtFull } from '../core/calendar.ts';
 import { buildContext, emptySlots, onCallInUse, referencedDoctorIds } from '../core/context.ts';
 import type { Ctx, DocCtx } from '../core/context.ts';
 import { SLOT_CODE, SLOT_NAME, SLOT_NAME_LC, TYPE_ORDER, TYPE_SHORT, VACATION_CODE, slotTime } from '../core/labels.ts';
+import type { Overtime } from '../core/overtime.ts';
+import { monthBalances, overtimeOf, periodLabel } from '../core/overtime.ts';
 import { computeStats } from '../core/stats.ts';
 import type { Assignments, DoctorType, Slot } from '../core/types.ts';
 import { ALL_SLOTS, VACATION_DAY_HOURS, isOnCall } from '../core/types.ts';
@@ -102,17 +104,30 @@ export function normNote(ctx: Ctx): string {
   return `Работни дни в месеца: ${ctx.workdays}.${norm}`;
 }
 
+/** What the two overtime columns hold. */
+export function overtimeNote(month: number): string {
+  const period = periodLabel(month);
+  return (
+    `„Извънр. ${period}“: часове над (+) или под (−) нормата, натрупани в четиримесечието до този месец включително. ` +
+    '„Извънр. година“: извънредните часове от началото на годината, всяко четиримесечие смятано отделно.'
+  );
+}
+
 function slotsOf(a: Assignments, date: string, id: string, slots: readonly Slot[]): Slot[] {
   const day = a[date];
   return day ? slots.filter((s) => day[s] === id) : [];
 }
 
-function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string): void {
+/** Per active doctor: hours over the norm gathered in the four-month period and in the year. */
+type OvertimeOf = ReadonlyMap<string, Overtime>;
+
+function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string, overtime: OvertimeOf): void {
   const n = ctx.n;
   const firstDayCol = 4;
   const statCol = firstDayCol + n;
   const onCall = onCallInUse(ctx, a);
-  const statHeaders = ['Часове', 'Норма', 'Разлика', 'Нощни', 'Почивни дни', ...(onCall ? ['На разпол.'] : [])];
+  // The two overtime headings break after the first word, not inside "I–IV".
+  const statHeaders = ['Часове', 'Норма', 'Разлика', `Извънр.\n${periodLabel(ctx.month)}`, 'Извънр.\nгодина', 'Нощни', 'Почивни дни', ...(onCall ? ['На разпол.'] : [])];
   const lastCol = statCol + statHeaders.length - 1;
 
   const ws = wb.addWorksheet('График', {
@@ -131,7 +146,7 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
   ws.getColumn(2).width = 28;
   ws.getColumn(3).width = 13;
   for (let i = 0; i < n; i++) ws.getColumn(firstDayCol + i).width = 4.6;
-  for (let i = 0; i < statHeaders.length; i++) ws.getColumn(statCol + i).width = i >= 4 ? 9.5 : 8.5;
+  for (const [i, label] of statHeaders.entries()) ws.getColumn(statCol + i).width = Math.max(...label.split('\n').map((line) => line.length)) > 7 ? 9.5 : 8.5;
 
   ws.mergeCells(1, 1, 1, lastCol);
   const titleCell = ws.getCell(1, 1);
@@ -210,9 +225,13 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
     plain(statCol + 1, dc.active ? round1(st.norm) : '–');
     const diff = plain(statCol + 2, dc.active ? round1(st.diff) : '–');
     diff.numFmt = signedFormat(diff.value);
-    plain(statCol + 3, st.nights);
-    plain(statCol + 4, st.restDuties);
-    if (onCall) plain(statCol + 5, st.onCalls);
+    const extra = overtime.get(id);
+    const period = plain(statCol + 3, extra ? round1(extra.period) : '–');
+    period.numFmt = signedFormat(period.value);
+    plain(statCol + 4, extra ? round1(extra.year) : '–');
+    plain(statCol + 5, st.nights);
+    plain(statCol + 6, st.restDuties);
+    if (onCall) plain(statCol + 7, st.onCalls);
     ws.getRow(row).height = 18;
     row++;
   }
@@ -255,6 +274,11 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
   const note = ws.getCell(row, 1);
   note.value = `Изготвен на ${fmtFull(Math.floor(Date.now() / 86_400_000))}. ${normNote(ctx)}`;
   note.font = { name: FONT, size: 9, color: { argb: COLOR.muted } };
+  row++;
+  ws.mergeCells(row, 1, row, lastCol);
+  const extraNote = ws.getCell(row, 1);
+  extraNote.value = overtimeNote(ctx.month);
+  extraNote.font = { name: FONT, size: 9, color: { argb: COLOR.muted } };
 }
 
 function daySheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
@@ -307,16 +331,21 @@ function daySheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
   }
 }
 
-function hoursSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
-  const ws = wb.addWorksheet('Часове', { views: [{ state: 'frozen', ySplit: 1 }] });
+function hoursSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, overtime: OvertimeOf): void {
+  const ws = wb.addWorksheet('Часове', {
+    views: [{ state: 'frozen', ySplit: 1 }],
+    pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+  });
   const onCall = onCallInUse(ctx, a);
+  const periodHeader = `Извънредни\n${periodLabel(ctx.month)}`;
   const headers = [
     'Лекар', 'Щат', 'Кабинет', 'I смяна', 'I смяна – втори лекар', 'II смяна', 'Дневни дежурства', 'Нощни дежурства',
     ...(onCall ? ['На разположение'] : []),
-    'Общо часове', 'Норма', 'Разлика', 'Работни дни в отпуск',
+    'Общо часове', 'Норма', 'Разлика', periodHeader, 'Извънредни от началото на годината', 'Работни дни в отпуск',
   ];
-  const widths = headers.map((h, i) => (i === 0 ? 28 : i === 1 ? 14 : h.length > 9 ? 13 : 10));
+  const widths = headers.map((h, i) => (i === 0 ? 28 : i === 1 ? 14 : h.length > 20 ? 16 : h.length > 9 ? 13 : 10));
   const diffCol = headers.indexOf('Разлика');
+  const periodCol = headers.indexOf(periodHeader);
   widths.forEach((w, i) => (ws.getColumn(i + 1).width = w));
   headers.forEach((h, i) => {
     const c = ws.getCell(1, i + 1);
@@ -326,12 +355,13 @@ function hoursSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
     c.border = BORDER;
     fill(c, COLOR.header);
   });
-  ws.getRow(1).height = 30;
+  ws.getRow(1).height = 44;
 
   const stats = computeStats(ctx, a);
   let r = 2;
   for (const dc of orderedDoctors(ctx)) {
     const st = stats.perDoctor.get(dc.doc.id)!;
+    const extra = overtime.get(dc.doc.id);
     const values: Array<string | number> = [
       dc.doc.name || '(без име)',
       TYPE_SHORT[dc.doc.type],
@@ -345,6 +375,8 @@ function hoursSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
       st.hours,
       dc.active ? round1(st.norm) : '–',
       dc.active ? round1(st.diff) : '–',
+      extra ? round1(extra.period) : '–',
+      extra ? round1(extra.year) : '–',
       st.vacWorkdays,
     ];
     values.forEach((v, i) => {
@@ -353,7 +385,7 @@ function hoursSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments): void {
       c.font = { name: FONT, size: 10 };
       c.alignment = { horizontal: i === 0 ? 'left' : 'center', vertical: 'middle', indent: i === 0 ? 1 : 0 };
       c.border = BORDER;
-      if (i === diffCol) c.numFmt = signedFormat(v);
+      if (i === diffCol || i === periodCol) c.numFmt = signedFormat(v);
     });
     r++;
   }
@@ -364,8 +396,10 @@ export async function buildWorkbook(req: ExportRequest): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Клиничен график';
   wb.created = new Date();
-  gridSheet(wb, ctx, req.assignments, exportTitle(ctx.year, ctx.month, req.title));
+  const balances = monthBalances(ctx, req.assignments);
+  const overtime = new Map(ctx.docs.filter((dc) => dc.active).map((dc) => [dc.doc.id, overtimeOf(req.overtimeBefore?.[dc.doc.id], balances.get(dc.doc.id))] as const));
+  gridSheet(wb, ctx, req.assignments, exportTitle(ctx.year, ctx.month, req.title), overtime);
   daySheet(wb, ctx, req.assignments);
-  hoursSheet(wb, ctx, req.assignments);
+  hoursSheet(wb, ctx, req.assignments, overtime);
   return Buffer.from(await wb.xlsx.writeBuffer());
 }

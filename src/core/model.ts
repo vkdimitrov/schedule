@@ -43,16 +43,16 @@ export const WEIGHTS = {
   /** deviation from the fair share of day duties, in duties */
   dayDuties: [[1, 1.5], [1, 6], [Infinity, 14]] as Segments,
   /**
-   * deviation from the fair share of clinic weeks, in weeks. Counted in whole weeks on
-   * purpose: counting single shifts would reward splitting weeks to even the numbers out.
+   * deviation from the fair share of weeks on the first shift, in weeks. Counted in whole
+   * weeks on purpose: counting single shifts would reward splitting weeks to even the numbers out.
    */
   clinicWeeks: [[0.5, 2], [0.5, 8], [Infinity, 16]] as Segments,
   /**
-   * a full-time clinician who holds no clinic week at all. Duplicated first shifts can
-   * make up the hours, which is why this needs a price of its own: being the second
-   * doctor all month is not the same as taking one's turn in the clinic.
+   * a full-time clinician without a single clinic shift of their own (first or second) all
+   * month. Duplicated first shifts can make up the hours, which is why this needs a price
+   * of its own: being the second doctor all month is not the same as taking one's turn.
    */
-  noClinicWeek: 20,
+  noClinicShift: 20,
   /** half-time doctors: distance from the wanted day : night duty mix, in duties */
   halfMix: [[0.25, 2], [0.75, 12], [Infinity, 30]] as Segments,
   /** deviation from the fair share of turns on call, in turns */
@@ -88,12 +88,16 @@ export const WEIGHTS = {
   /** day duties on two consecutive rest days */
   consecutiveDays: 16,
   /**
-   * a workday without a clinic shift for a clinician who takes part in a week in
-   * which rule 5 cannot be kept (nobody can hold it in full, or a clinician who
+   * a workday without the first shift for a clinician who takes part in a week in
+   * which rule 5 cannot be kept (nobody can hold it in full, or the clinician who
    * began it in the adjacent month cannot continue) – see the rule 5 section
    */
   sharedDay: 30,
-  /** changing shift type from one workday to the next inside a clinic week */
+  /**
+   * a clinician's shift (first, second, or the cabinet when covering it) on one workday
+   * and not on the next: runs of days are easier to follow than single scattered ones.
+   * For the second shift this is all that is left of the weeks: a slight preference.
+   */
   switch: 1,
   /** night duties two days apart (night – day off – night) */
   spacing: 2,
@@ -231,7 +235,7 @@ const SLOT_INDEX = Object.fromEntries(ALL_SLOTS.map((slot, i) => [slot, i])) as 
 interface BorderSide {
   /** its Monday–Friday workdays */
   nums: readonly number[];
-  /** clinicians holding the clinic there; null when nothing is known about that part */
+  /** clinicians holding the first shift there; null when nothing is known about that part */
   holders: Set<string> | null;
   /** the holders who are able to work every in-month workday of the week */
   continuing: Set<string>;
@@ -483,13 +487,9 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
     if (lastNight >= 0 && nextFirst && WORK_SLOTS.some((s) => nextFirst[s] === id)) b.ruleLe([[lastNight, 1]], 0);
   }
 
-  /* ---------------- rule 5: whole clinic weeks for full-time clinicians ---------------- */
+  /* ---------------- rule 5: the first shift is one clinician's for the whole week ---------------- */
 
-  /**
-   * per doctor: one column per week, 1 exactly when the doctor holds a clinic shift of
-   * their own that week. This is what the fair shares count: a week spent only as the
-   * second doctor of the first shift is not a clinic week.
-   */
+  /** per doctor: one column per week, 1 exactly when the doctor holds first shifts that week */
   const weekCols: number[][] = ctx.docs.map(() => []);
 
   for (const wk of ctx.weeks) {
@@ -498,52 +498,49 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
     const carriedNight = (dc: DocCtx): boolean => prevLast?.night === dc.doc.id && wk.work.includes(0);
     const sides: BorderSide[] = [borderSide(ctx, wk.before, wk.work, carriedNight), borderSide(ctx, wk.after, wk.work, () => false)];
 
-    /** Days in the adjacent month's part of the week on which the clinician is not in the clinic. */
+    /** Days in the adjacent month's part of the week on which the first shift is not this clinician's. */
     const missingOutside = (dc: DocCtx): number => {
       let count = 0;
       for (const side of sides) {
         for (const num of side.nums) {
-          if (side.holders === null) {
-            if (isAbsent(dc, num)) count++;
-          } else {
-            const a = neighborDay(ctx, num);
-            if (a?.s1 !== dc.doc.id && a?.s1b !== dc.doc.id && a?.s2 !== dc.doc.id) count++;
-          }
+          if (side.holders === null ? isAbsent(dc, num) : neighborDay(ctx, num)?.s1 !== dc.doc.id) count++;
         }
       }
       return count;
     };
 
-    /** May this clinician hold the clinic on every workday of the week? */
+    /**
+     * May this clinician take the first shift on every workday of the week? Each of them
+     * has to be open to the clinician: at work that day, and the shift not locked to
+     * somebody else. In the adjacent month's part the clinician is the one who holds it,
+     * or – when nothing is known about that part – at least able to work there.
+     */
     const canHold = (dc: DocCtx): boolean =>
       dc.active &&
       !carriedNight(dc) &&
-      wk.work.every((t) => !dc.absent[t]) &&
-      sides.every((side) => (side.holders === null ? !side.nums.some((num) => isAbsent(dc, num)) : side.continuing.has(dc.doc.id)));
-    // When nobody can, rule 5 cannot hold for anyone that week. Rather than leaving the
-    // clinic empty, the week is shared: every missing day is priced instead of forbidden,
-    // which keeps the number of clinicians sharing it as small as possible.
+      wk.work.every((t) => X(dc.i, t, 's1') >= 0) &&
+      sides.every((side) =>
+        side.holders === null ? !side.nums.some((num) => isAbsent(dc, num)) : side.holders.size === 1 && side.continuing.has(dc.doc.id),
+      );
+    // When nobody can, rule 5 cannot hold that week: everybody is away on one of its days,
+    // the clinician who began it cannot go on, or locked shifts split it. Rather than
+    // leaving the first shift empty, the week is shared: every missing day is priced
+    // instead of forbidden, which keeps the number of clinicians sharing it as small as possible.
     const shared = !ctx.docs.some((dc) => dc.doc.type === 'full' && canHold(dc));
 
     for (const dc of ctx.docs) {
       if (dc.doc.type !== 'full') continue;
       const d = dc.i;
       const id = dc.doc.id;
-      const vars: number[] = [];
-      // A weekend day marked as a workday is open only to the clinicians of that week.
-      for (const t of [...wk.work, ...wk.extra]) {
-        for (const s of ['s1', 's2'] as const) {
-          const c = X(d, t, s);
-          if (c >= 0) vars.push(c);
-        }
-      }
+      // Monday to Friday only: a weekend day marked as a workday is a day of its own.
+      const vars = wk.work.map((t) => X(d, t, 's1')).filter((c) => c >= 0);
       const must = sides.some((side) => side.continuing.has(id));
       if (vars.length === 0 && !must) continue;
 
-      // blk: bound to the week (in the clinic on each of its workdays).
+      // blk: holds the first shift of the week.
       const blk = b.bin();
       for (const v of vars) b.row([[v, 1], [blk, -1]], -Infinity, 0);
-      // hold: 1 with a shift of their own in the week, 0 without – it has no room in between.
+      // hold: 1 with a first shift in the week, 0 without – it has no room in between.
       if (vars.length > 0) {
         const hold = b.col(0, 1);
         weekCols[d].push(hold);
@@ -551,9 +548,8 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
         b.row([...vars.map((v) => [v, 1] as const), [hold, -1]], 0, Infinity);
       }
 
-      // Who holds a shift of the week is in the clinic on each of its workdays: on a shift
-      // of their own, or as the second doctor of the first shift (which binds nobody).
-      const present = (t: number): Term[] => [[X(d, t, 's1'), 1], [X(d, t, 's1b'), 1], [X(d, t, 's2'), 1], [blk, -1]];
+      // Who takes the first shift on one workday of the week takes it on all of them.
+      const present = (t: number): Term[] => [[X(d, t, 's1'), 1], [blk, -1]];
       if (shared) {
         for (const t of wk.work) b.row([...present(t), [b.col(0, 1, false, WEIGHTS.sharedDay), 1]], 0, Infinity);
         b.cost[blk] += WEIGHTS.sharedDay * missingOutside(dc);
@@ -566,28 +562,9 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
             if (side.nums.some((num) => isAbsent(dc, num))) b.ruleLe([[blk, 1]], 0);
           } else if (side.continuing.has(id)) {
             b.ruleGe([[blk, 1]], 1);
-          } else if (side.holders.has(id)) {
-            // Began the week but cannot continue it; the rows above already keep them out.
-          } else if (side.continuing.size === side.holders.size) {
-            // The week is continued by everyone who began it: nobody else steps in.
-            b.ruleLe([[blk, 1]], 0);
           } else {
-            // Stands in for a holder who cannot continue: allowed, but as few as possible.
-            b.cost[blk] += WEIGHTS.sharedDay * side.nums.length;
-          }
-        }
-      }
-
-      // Tidy weeks: keep the same shift from one workday to the next.
-      if (dc.active) {
-        for (let k = 0; k + 1 < wk.work.length; k++) {
-          for (const s of ['s1', 's2'] as const) {
-            const a = X(d, wk.work[k], s);
-            const c = X(d, wk.work[k + 1], s);
-            if (a < 0 || c < 0) continue;
-            const sw = b.col(0, 1, false, WEIGHTS.switch);
-            b.row([[a, 1], [c, -1], [sw, -1]], -Infinity, 0);
-            b.row([[c, 1], [a, -1], [sw, -1]], -Infinity, 0);
+            // The clinician who began the week goes on with it: nobody else steps in.
+            b.ruleLe([[blk, 1]], 0);
           }
         }
       }
@@ -698,16 +675,20 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
       }
     }
 
-    // A clinician covering the cabinet keeps it for consecutive days where possible.
+    // Tidy weeks: a clinician keeps the same shift from one workday to the next where
+    // possible – the second shift, the cabinet when covering it, and the first shift in a
+    // week that has to be shared.
     if (dc.doc.type === 'full') {
       for (const wk of ctx.weeks) {
         for (let k = 0; k + 1 < wk.work.length; k++) {
-          const a = X(d, wk.work[k], 'cab');
-          const c = X(d, wk.work[k + 1], 'cab');
-          if (a < 0 || c < 0) continue;
-          const sw = b.col(0, 1, false, WEIGHTS.switch);
-          b.row([[a, 1], [c, -1], [sw, -1]], -Infinity, 0);
-          b.row([[c, 1], [a, -1], [sw, -1]], -Infinity, 0);
+          for (const s of ['cab', 's1', 's2'] as const) {
+            const a = X(d, wk.work[k], s);
+            const c = X(d, wk.work[k + 1], s);
+            if (a < 0 || c < 0) continue;
+            const sw = b.col(0, 1, false, WEIGHTS.switch);
+            b.row([[a, 1], [c, -1], [sw, -1]], -Infinity, 0);
+            b.row([[c, 1], [a, -1], [sw, -1]], -Infinity, 0);
+          }
         }
       }
     }
@@ -730,14 +711,17 @@ export function buildModel(ctx: Ctx, pins: readonly PinInput[], seed: number): B
     fairShare(group, slotCols((v) => v.slot === 'night'), WEIGHTS.nights);
     fairShare(group, slotCols((v) => ctx.days[v.t].rest && (v.slot === 'day' || v.slot === 'night')), WEIGHTS.restDuties);
     fairShare(group, slotCols((v) => v.slot === 'day'), WEIGHTS.dayDuties);
-    // Nobody is left with night duties only: the clinic weeks are shared out too.
+    // The weeks on the first shift are shared out too.
     if (type === 'full') fairShare(group, (dc) => weekCols[dc.i], WEIGHTS.clinicWeeks);
   }
-  // …and everybody takes at least one of them.
+  // Nobody is left with night duties and duplicated shifts only: every clinician takes a
+  // clinic shift of their own, first or second, at least once.
   for (const dc of ctx.docs) {
-    if (!dc.active || dc.doc.type !== 'full' || weekCols[dc.i].length === 0) continue;
-    const none = b.col(0, 1, false, WEIGHTS.noClinicWeek);
-    b.row([...weekCols[dc.i].map((c) => [c, 1] as const), [none, 1]], 1, Infinity);
+    if (!dc.active || dc.doc.type !== 'full') continue;
+    const own = varsOf[dc.i].filter((v) => v.slot === 's1' || v.slot === 's2');
+    if (own.length === 0) continue;
+    const none = b.col(0, 1, false, WEIGHTS.noClinicShift);
+    b.row([...own.map((v) => [v.col, 1] as const), [none, 1]], 1, Infinity);
   }
   // Being on call is shared between those who can be.
   fairShare(

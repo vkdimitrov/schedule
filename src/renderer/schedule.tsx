@@ -6,6 +6,8 @@ import { DOW_LONG, DOW_SHORT, MONTH_NAMES, fmtShort, isRestDay, numOf, parseYm }
 import type { Ctx, DayInfo, DocCtx } from '../core/context.ts';
 import { buildContext, emptySlots, onCallInUse, referencedDoctorIds, typeProblem } from '../core/context.ts';
 import { SLOT_CODE, SLOT_NAME, TYPE_GROUP, TYPE_ORDER, slotTime } from '../core/labels.ts';
+import type { Overtime } from '../core/overtime.ts';
+import { monthBalances, overtimeOf, periodLabel } from '../core/overtime.ts';
 import type { ScheduleStats } from '../core/stats.ts';
 import { computeStats } from '../core/stats.ts';
 import type { Assignments, DoctorType, MonthData, Slot } from '../core/types.ts';
@@ -15,8 +17,8 @@ import { validate } from '../core/validate.ts';
 import type { GenerateOutcome } from '../shared/api.ts';
 import {
   addGeneratedVariant, applyGenerated, canAddVariant, clearMonth, countAssigned, countPins, deleteVariant, isPinned, keepOnlySelected,
-  monthOf, pinAll, pinDay, pinInputs, pinUntil, resetMonthNorms, scheduleInput, selectVariant, selectedVariant, setAssignment, setDayOverride,
-  setMonthNorm, setUnavailableDay, setVacationDay, togglePin,
+  monthOf, overtimeBeforeOf, pinAll, pinDay, pinInputs, pinUntil, resetMonthNorms, scheduleInput, selectVariant, selectedVariant, setAssignment,
+  setDayOverride, setMonthNorm, setUnavailableDay, setVacationDay, togglePin,
 } from './actions.ts';
 import type { AppStore } from './store.ts';
 import type { AnchorRect, ToastSpec } from './ui.tsx';
@@ -27,7 +29,13 @@ const cls = (...parts: Array<string | false | null | undefined>): string => part
 const fmtHours = (v: number): string => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
 
 /** Number of statistic columns at the right of the grid; one more when somebody may be on call. */
-const STAT_COLUMNS = 7;
+const STAT_COLUMNS = 9;
+
+/** "+12", "−6.5" or "0" */
+const fmtSigned = (v: number): string => (Math.abs(v) < 0.05 ? '0' : `${v > 0 ? '+' : '−'}${fmtHours(Math.abs(v))}`);
+const signClass = (v: number): string => (Math.abs(v) < 0.5 ? 'muted' : v > 0 ? 'over' : 'under');
+
+const PERIOD_MONTHS: Record<string, string> = { 'I–IV': 'януари–април', 'V–VIII': 'май–август', 'IX–XII': 'септември–декември' };
 
 function todayIso(): string {
   const d = new Date();
@@ -62,6 +70,12 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
   const stats = useMemo(() => computeStats(ctx, month.assignments), [ctx, month.assignments]);
   /** The on-call slots are shown only where they can matter: with a resident in the team. */
   const onCall = useMemo(() => onCallInUse(ctx, month.assignments), [ctx, month.assignments]);
+  /** Hours over the norm gathered in the four-month period and in the year, with this month's on top. */
+  const overtimeBefore = useMemo(() => overtimeBeforeOf(data, ym), [data, ym]);
+  const overtime = useMemo(() => {
+    const balances = monthBalances(ctx, month.assignments, stats);
+    return new Map(ctx.docs.filter((dc) => dc.active).map((dc) => [dc.doc.id, overtimeOf(overtimeBefore.get(dc.doc.id), balances.get(dc.doc.id))] as const));
+  }, [ctx, month.assignments, stats, overtimeBefore]);
 
   const [view, setView] = useState<'grid' | 'days'>('grid');
   const [sel, setSel] = useState<Selection>(null);
@@ -176,7 +190,7 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
   };
 
   const exportXlsx = async (): Promise<void> => {
-    const res = await window.api.exportXlsx({ input, assignments: month.assignments, title: data.settings.clinicName });
+    const res = await window.api.exportXlsx({ input, assignments: month.assignments, title: data.settings.clinicName, overtimeBefore: Object.fromEntries(overtimeBefore) });
     if (res.saved) {
       const file = res.path;
       toast({
@@ -280,6 +294,8 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
           ctx={ctx}
           month={month}
           stats={stats}
+          overtime={overtime}
+          period={periodLabel(monthNo)}
           errorKeys={errorKeys}
           flash={flash?.keys}
           editable={editing}
@@ -546,6 +562,10 @@ interface GridProps {
   ctx: Ctx;
   month: MonthData;
   stats: ScheduleStats;
+  /** per active doctor: hours over the norm gathered in the four-month period and in the year */
+  overtime: ReadonlyMap<string, Overtime>;
+  /** the four-month period of the month: "I–IV", "V–VIII" or "IX–XII" */
+  period: string;
   errorKeys: Set<string>;
   flash?: Set<string>;
   selected?: string;
@@ -572,7 +592,7 @@ function DayHeadCell({ day, today, selected, onDay }: { day: DayInfo; today: str
   );
 }
 
-function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCall, onCell, onDay }: GridProps) {
+function Grid({ ctx, month, stats, overtime, period, errorKeys, flash, selected, editable, onCall, onCell, onDay }: GridProps) {
   const today = todayIso();
   const empty = countAssigned(month) === 0;
   const groups = TYPE_ORDER.map((type) => ({ type, docs: ctx.docs.filter((dc) => dc.doc.type === type) })).filter((g) => g.docs.length > 0);
@@ -607,6 +627,22 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCall,
             <th class="stat" title="Часове над (+) или под (−) нормата">
               +/−
             </th>
+            <th
+              class="stat two-lines"
+              title={`Часове над (+) или под (−) нормата, натрупани в четиримесечието ${PERIOD_MONTHS[period]} до този месец включително. Месец под нормата намалява натрупаното от другите. Часовете над нормата се плащат след края на четиримесечието.`}
+            >
+              Извънр.
+              <br />
+              {period}
+            </th>
+            <th
+              class="stat two-lines"
+              title="Извънредни часове от началото на годината до този месец включително. Всяко четиримесечие се смята отделно: недостигът от приключило четиримесечие не се пренася."
+            >
+              Извънр.
+              <br />
+              година
+            </th>
             <th class="stat" title="Дневни смени в работни дни: кабинет, I смяна (и като втори лекар) и II смяна">
               Смени
             </th>
@@ -636,6 +672,7 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCall,
               {g.docs.map((dc) => {
                 const id = dc.doc.id;
                 const st = stats.perDoctor.get(id)!;
+                const extra = overtime.get(id);
                 return (
                   <tr key={id}>
                     <td class="name" title={dc.doc.name}>
@@ -690,15 +727,17 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCall,
                     {dc.active ? (
                       <>
                         <td class="stat muted">{fmtHours(st.norm)}</td>
-                        <td class={cls('stat', Math.abs(st.diff) < 0.5 ? 'muted' : st.diff > 0 ? 'over' : 'under')}>
-                          {Math.abs(st.diff) < 0.05 ? '0' : `${st.diff > 0 ? '+' : '−'}${fmtHours(Math.abs(st.diff))}`}
-                        </td>
+                        <td class={cls('stat', signClass(st.diff))}>{fmtSigned(st.diff)}</td>
+                        <td class={cls('stat', signClass(extra?.period ?? 0))}>{fmtSigned(extra?.period ?? 0)}</td>
+                        <td class={cls('stat', (extra?.year ?? 0) >= 0.5 ? 'over' : 'muted')}>{fmtHours(extra?.year ?? 0)}</td>
                       </>
                     ) : (
                       <>
                         <td class="stat muted" title="Архивиран лекар – без норма">
                           –
                         </td>
+                        <td class="stat muted">–</td>
+                        <td class="stat muted">–</td>
                         <td class="stat muted">–</td>
                       </>
                     )}

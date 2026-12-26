@@ -377,23 +377,18 @@ export function neighborDay(ctx: Ctx, num: number): DayAssignment | undefined {
 }
 
 /**
- * Full-time clinicians holding clinic day shifts in the part of a week that lies in
+ * Full-time clinicians holding the first clinic shift in the part of a week that lies in
  * an adjacent month (`nums` = the workdays of that part). Returns null when nothing
  * is known about that part: the adjacent month has no schedule, or nobody holds a
- * clinic shift there. The in-month part of the week is then judged on its own.
+ * first shift there. The in-month part of the week is then judged on its own.
  */
 export function borderWeekHolders(ctx: Ctx, nums: readonly number[]): Set<string> | null {
   const holders = new Set<string>();
   for (const num of nums) {
-    const a = neighborDay(ctx, num);
-    if (!a) continue;
-    for (const slot of ['s1', 's2'] as const) {
-      const id = a[slot];
-      // Only full-time clinicians are bound to whole weeks: not the cabinet doctor's or a
-      // resident's second shifts, and not a doctor who is no longer on file. Being the
-      // second doctor of a first shift (s1b) does not make anyone a holder either.
-      if (id && ctx.typeOf.get(id) === 'full') holders.add(id);
-    }
+    // Rule 5 is about the first shift (not the second one, nor its second doctor), and
+    // about full-time clinicians who are still on file.
+    const id = neighborDay(ctx, num)?.s1;
+    if (id && ctx.typeOf.get(id) === 'full') holders.add(id);
   }
   return holders.size > 0 ? holders : null;
 }

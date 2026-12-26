@@ -81,30 +81,44 @@ test('a holiday next to the weekend extends the protected days', () => {
   );
 });
 
-test('rule 5: clinic shifts cover the whole week', () => {
-  const partial = sched([
-    ['2027-02-01', 's1', 'F1'],
-    ['2027-02-02', 's1', 'F1'],
-    ['2027-02-03', 's1', 'F1'],
-    ['2027-02-04', 's1', 'F1'],
-  ]);
+test('rule 5: the first shift is one clinician\'s for the whole week, the second shift is free', () => {
+  const days = ['2027-02-01', '2027-02-02', '2027-02-03', '2027-02-04', '2027-02-05'];
+  const first = (id: string): Array<[string, Slot, string]> => days.map((d) => [d, 's1', id] as [string, Slot, string]);
+  const partial = sched(first('F1').slice(0, 4));
   const v = errors(feb(), partial);
   assert.ok(has(v, 'week-block', 'F1'));
   assert.equal(v[0].rule, 5);
+  assert.match(v[0].message, /I смяна в клиниката се дава за цялата седмица \(01\.02–05\.02\), а липсва на 05\.02/);
+  assert.equal(errors(feb(), sched(first('F1'))).length, 0);
 
-  // Mixed shifts are fine as long as every workday has one.
+  // A second shift, or a day as second doctor, does not stand in for the first shift.
   const mixed = sched([
     ['2027-02-01', 's1', 'F1'],
     ['2027-02-02', 's2', 'F1'],
     ['2027-02-03', 's1', 'F1'],
     ['2027-02-03', 's2', 'F1'],
-    ['2027-02-04', 's2', 'F1'],
+    ['2027-02-04', 's1b', 'F1'],
+    ['2027-02-04', 's1', 'F2'],
     ['2027-02-05', 's1', 'F1'],
   ]);
-  assert.equal(errors(feb(), mixed).length, 0);
+  const broken = errors(feb(), mixed);
+  assert.deepEqual(broken.map((e) => `${e.code}:${e.doctorId}`).sort(), ['week-block:F1', 'week-block:F2']);
 
-  // The cabinet doctor's second shifts are not bound to weeks.
-  assert.equal(errors(feb(), sched([['2027-02-02', 'cab', 'K1'], ['2027-02-02', 's2', 'K1']])).length, 0);
+  // The second shift changes hands freely: another clinician every day, the holder of the
+  // first shift (a 12-hour day), the cabinet doctor, or one clinician all week.
+  const freeSecond = sched([
+    ...first('F1'),
+    ['2027-02-01', 's2', 'F2'],
+    ['2027-02-02', 's2', 'F3'],
+    ['2027-02-03', 's2', 'F1'],
+    ['2027-02-04', 'cab', 'K1'],
+    ['2027-02-04', 's2', 'K1'],
+    ['2027-02-05', 's2', 'F2'],
+  ]);
+  assert.equal(errors(feb(), freeSecond).length, 0);
+  assert.equal(errors(feb(), sched([...first('F1'), ...days.map((d) => [d, 's2', 'F2'] as [string, Slot, string])])).length, 0);
+  // Second shifts alone bind nobody, whatever the days.
+  assert.equal(errors(feb(), sched([['2027-02-02', 's2', 'F2'], ['2027-02-04', 's2', 'F2'], ['2027-02-09', 's2', 'F3']])).length, 0);
 });
 
 test('rule 5 across a month border', () => {
@@ -125,7 +139,11 @@ test('rule 5 across a month border', () => {
   const v = errors(withPrev, aprilF2);
   assert.ok(has(v, 'week-block', 'F1'));
   assert.ok(has(v, 'week-block', 'F2'));
-  assert.equal(errors(withPrev, sched([['2027-04-01', 's1', 'F1'], ['2027-04-02', 's2', 'F1']])).length, 0);
+  assert.equal(errors(withPrev, sched([['2027-04-01', 's1', 'F1'], ['2027-04-02', 's1', 'F1']])).length, 0);
+  // A second shift is not a continuation of the first one…
+  assert.ok(has(errors(withPrev, sched([['2027-04-01', 's1', 'F1'], ['2027-04-02', 's2', 'F1']])), 'week-block', 'F1'));
+  // …and the second shifts of the week are anybody's, in both months.
+  assert.equal(errors(withPrev, sched([['2027-04-01', 's1', 'F1'], ['2027-04-02', 's1', 'F1'], ['2027-04-01', 's2', 'F2'], ['2027-04-02', 's2', 'F3']])).length, 0);
 });
 
 test('a neighbouring month without clinic shifts in the border week says nothing about it', () => {
@@ -138,6 +156,10 @@ test('a neighbouring month without clinic shifts in the border week says nothing
   const away = input(2027, 4, team(3, 1), { prev: march });
   away.doctors.find((d) => d.id === 'F2')!.unavailable = ['2027-03-31'];
   assert.ok(has(errors(away, sched([['2027-04-01', 's1', 'F2'], ['2027-04-02', 's1', 'F2']])), 'week-block', 'F2'));
+
+  // A clinician's second shifts in the March part say nothing about the first shift either.
+  const second = sched([['2027-03-29', 's2', 'F1'], ['2027-03-30', 's2', 'F1'], ['2027-03-31', 's2', 'F1']]);
+  assert.equal(errors(input(2027, 4, team(3, 1), { prev: second }), sched([['2027-04-01', 's1', 'F2'], ['2027-04-02', 's1', 'F2']])).length, 0);
 });
 
 test('rule 5 is about Monday to Friday', () => {
@@ -148,8 +170,9 @@ test('rule 5 is about Monday to Friday', () => {
   assert.equal(errors(inp, sched(week)).length, 0);
   // … the Saturday may be added by the same clinician …
   assert.equal(errors(inp, sched([...week, ['2027-02-13', 's1', 'F1']])).length, 0);
-  // … but a clinician with only the Saturday shift has an incomplete week.
-  assert.ok(has(errors(inp, sched([...week, ['2027-02-13', 's1', 'F2']])), 'week-block', 'F2'));
+  // … or by another one: it is a day of its own and starts no week.
+  assert.equal(errors(inp, sched([...week, ['2027-02-13', 's1', 'F2']])).length, 0);
+  assert.equal(errors(inp, sched([['2027-02-13', 's1', 'F2'], ['2027-02-13', 's2', 'F3']])).length, 0);
 });
 
 test('a week with no workday in this month is left to the adjacent month', () => {
@@ -323,16 +346,17 @@ test('rule 12: the first shift may have a second doctor', () => {
   assert.ok(has(errors(feb(), sched([['2027-02-01', 'night', 'F2'], ['2027-02-02', 's1b', 'F2']])), 'rest', 'F2'));
 });
 
-test('rule 5 and duplicated shifts: they bind nobody, but count as a day in the clinic', () => {
+test('rule 5 and duplicated shifts: they bind nobody and replace nothing', () => {
   const week = (id: string, slot: Slot, skip?: string): Array<[string, Slot, string]> =>
     ['2027-02-01', '2027-02-02', '2027-02-03', '2027-02-04', '2027-02-05'].filter((d) => d !== skip).map((d) => [d, slot, id] as [string, Slot, string]);
   // F2 is second doctor on a single day: no clinic week starts for F2.
   assert.equal(errors(feb(), sched([...week('F1', 's1'), ['2027-02-03', 's1b', 'F2']])).length, 0);
-  // F2 holds the second shift, except on Wednesday…
-  const broken = errors(feb(), sched([...week('F1', 's1'), ...week('F2', 's2', '2027-02-03')]));
-  assert.ok(has(broken, 'week-block', 'F2'));
-  // …unless F2 is in the clinic that day as the second doctor of the first shift.
-  assert.equal(errors(feb(), sched([...week('F1', 's1'), ...week('F2', 's2', '2027-02-03'), ['2027-02-03', 's1b', 'F2']])).filter((v) => v.code === 'week-block').length, 0);
+  // F2 holds the second shift except on Wednesday: nothing wrong with that any more.
+  assert.equal(errors(feb(), sched([...week('F1', 's1'), ...week('F2', 's2', '2027-02-03')])).length, 0);
+  // F1 holds the first shift except on Wednesday, when F1 is only the second doctor beside F2: a split week.
+  const split = errors(feb(), sched([...week('F1', 's1', '2027-02-03'), ['2027-02-03', 's1', 'F2'], ['2027-02-03', 's1b', 'F1']]));
+  assert.ok(has(split, 'week-block', 'F1'));
+  assert.ok(has(split, 'week-block', 'F2'));
 });
 
 test('rule 13: a resident is on the first shift only beside a clinician', () => {

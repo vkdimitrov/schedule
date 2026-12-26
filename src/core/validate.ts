@@ -7,7 +7,8 @@
  *  2 at least 12 hours between a daytime shift and a night duty
  *  3 nothing during a vacation
  *  4 nothing on a weekend (rest days) adjoining a vacation
- *  5 a full-time clinician's clinic day shifts cover the whole Mon–Fri week
+ *  5 the first clinic shift is one full-time clinician's for the whole Mon–Fri week
+ *    (the second shift is not bound to weeks: it may change hands every day)
  *  6 the cabinet is taken by the cabinet doctor, or by a full-time clinician while the cabinet doctor is away
  *  7 the cabinet doctor takes night duties only on Saturday
  *  8 a full-time clinician may take both clinic shifts on one day
@@ -26,7 +27,7 @@ import { fmtShort, fmtWithDow } from './calendar.ts';
 import type { Ctx, DocCtx, TypeProblem } from './context.ts';
 import { borderWeekHolders, emptySlots, isAbsent, neighborDay, typeProblem } from './context.ts';
 import { SLOT_NAME, SLOT_NAME_LC } from './labels.ts';
-import type { Assignments, DayAssignment, Slot } from './types.ts';
+import type { Assignments, Slot } from './types.ts';
 import { DAYTIME_SLOTS, ONCALL_SLOTS, isOnCall, supervisedBy } from './types.ts';
 
 export type ViolationCode =
@@ -86,16 +87,6 @@ function typeMessage(problem: TypeProblem, who: string, slot: Slot): string {
     case 'oncall-type':
       return `${who}: на разположение може да бъде само клиницист на пълен щат или кабинетният лекар.`;
   }
-}
-
-/** Holds a clinic day shift of their own: this is what binds a clinician to the whole week. */
-function hasClinic(a: DayAssignment | undefined, id: string): boolean {
-  return !!a && (a.s1 === id || a.s2 === id);
-}
-
-/** Is in the clinic that day, as the holder of a shift or as the second doctor of the first shift. */
-function inClinic(a: DayAssignment | undefined, id: string): boolean {
-  return !!a && (a.s1 === id || a.s1b === id || a.s2 === id);
 }
 
 export function validate(ctx: Ctx, assignments: Assignments): Violation[] {
@@ -272,33 +263,28 @@ export function validate(ctx: Ctx, assignments: Assignments): Violation[] {
   return out;
 }
 
-/** Rule 5: clinic day shifts of a full-time clinician cover every workday of the week. */
+/**
+ * Rule 5: a full-time clinician who takes the first clinic shift takes it on every Monday–Friday
+ * workday of the week. The second shift, the second doctor of the first shift and a weekend day
+ * marked as a workday are outside the rule.
+ */
 function weekBlocks(ctx: Ctx, dc: DocCtx, mine: Slot[][], out: Violation[]): void {
   const id = dc.doc.id;
   for (const wk of ctx.weeks) {
     // A week without a Monday–Friday workday in this month is the adjacent month's business.
     if (wk.work.length === 0) continue;
-    const withShift: number[] = [];
-    const without: number[] = [];
-    for (const t of wk.work) {
-      if (mine[t].includes('s1') || mine[t].includes('s2')) withShift.push(t);
-      // Being the second doctor of the first shift does not start a clinic week, but it
-      // does count as a day in the clinic for a clinician who holds the week.
-      else if (!mine[t].includes('s1b')) without.push(t);
-    }
-    // A weekend day marked as a workday counts as a clinic shift of the week, but is not required.
-    for (const t of wk.extra) if (mine[t].includes('s1') || mine[t].includes('s2')) withShift.push(t);
+    const withShift = wk.work.filter((t) => mine[t].includes('s1'));
+    const without = wk.work.filter((t) => !mine[t].includes('s1'));
 
     // The part of the week that lies in an adjacent month.
-    const outsideWith: number[] = [];
+    let outsideWith = 0;
     const outsideWithout: number[] = [];
     for (const nums of [wk.before, wk.after]) {
       const known = borderWeekHolders(ctx, nums) !== null;
       for (const num of nums) {
         if (known) {
-          const a = neighborDay(ctx, num);
-          if (hasClinic(a, id)) outsideWith.push(num);
-          else if (!inClinic(a, id)) outsideWithout.push(num);
+          if (neighborDay(ctx, num)?.s1 === id) outsideWith++;
+          else outsideWithout.push(num);
         } else if (isAbsent(dc, num)) {
           // Nothing is scheduled there, but the doctor cannot work that day anyway.
           outsideWithout.push(num);
@@ -306,7 +292,7 @@ function weekBlocks(ctx: Ctx, dc: DocCtx, mine: Slot[][], out: Violation[]): voi
       }
     }
 
-    if (withShift.length + outsideWith.length === 0) continue;
+    if (withShift.length + outsideWith === 0) continue;
     if (without.length + outsideWithout.length === 0) continue;
 
     const missing = [...without.map((t) => ctx.days[t].num), ...outsideWithout].sort((a, b) => a - b);
@@ -326,11 +312,8 @@ function weekBlocks(ctx: Ctx, dc: DocCtx, mine: Slot[][], out: Violation[]): voi
       rule: 5,
       kind: 'error',
       doctorId: id,
-      cells: [
-        ...withShift.flatMap((t) => mine[t].filter((s) => s === 's1' || s === 's2').map((slot) => ({ t, slot }))),
-        ...without.map((t) => ({ t })),
-      ],
-      message: `${dc.doc.name || 'Лекар без име'}: дневните смени в клиниката са за цялата седмица (${span}), а липсват на ${missing.map(fmtShort).join(', ')}.${why}`,
+      cells: [...withShift.map((t) => ({ t, slot: 's1' as Slot })), ...without.map((t) => ({ t }))],
+      message: `${dc.doc.name || 'Лекар без име'}: I смяна в клиниката се дава за цялата седмица (${span}), а липсва на ${missing.map(fmtShort).join(', ')}.${why}`,
     });
   }
 }

@@ -741,8 +741,14 @@ table.grid {
 
 .grid th.stat {
   line-height: 1.15;
-  padding: 0 2px;
   overflow: hidden;
+  /* the longest heading ("Почивни") just fits the column at this size */
+  font-size: 11px;
+}
+
+/* a heading of two short lines: what it counts, and over which months */
+.grid th.stat.two-lines {
+  white-space: normal;
 }
 
 .grid .stat {
@@ -754,6 +760,14 @@ table.grid {
 .grid thead .stat {
   z-index: 4;
   background: var(--surface-2);
+}
+
+.grid .stat:nth-last-child(10) {
+  right: calc(var(--stat-w) * 9);
+}
+
+.grid .stat:nth-last-child(9) {
+  right: calc(var(--stat-w) * 8);
 }
 
 .grid .stat:nth-last-child(8) {

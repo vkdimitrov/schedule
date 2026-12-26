@@ -21,32 +21,33 @@ const CASES = Number(process.env.FUZZ_CASES ?? 6);
 const SEED = Number(process.env.FUZZ_SEED ?? 20270301);
 
 /**
- * True when every full-time clinician who held a clinic shift in the neighbour's
- * part of the border week is able to work every in-month workday of that week.
- * Only then can the week be continued without breaking rule 5.
+ * True when the neighbour's part of the border week has no first shift held by a full-time
+ * clinician, or one clinician held it there and is able to work every in-month workday of
+ * that week. Only then can the week be continued without breaking rule 5.
  */
 function borderWeekContinuable(ctx: Ctx, neighbour: Assignments, side: 'before' | 'after'): boolean {
   const wk = side === 'before' ? ctx.weeks[0] : ctx.weeks[ctx.weeks.length - 1];
   const nums = wk[side];
+  const holders = new Set<string>();
   for (const num of nums) {
     const iso = new Date(num * 86_400_000).toISOString().slice(0, 10);
-    for (const slot of ['s1', 's2'] as const) {
-      const id = neighbour[iso]?.[slot];
-      if (!id) continue;
-      const dc = ctx.byId.get(id);
-      if (!dc) return false;
-      if (dc.doc.type !== 'full') continue;
-      if (wk.work.some((t) => dc.absent[t])) return false;
-      // A night duty on the last evening of the previous month rules out the 1st.
-      if (side === 'before' && wk.work.includes(0)) {
-        const lastIso = new Date((ctx.firstNum - 1) * 86_400_000).toISOString().slice(0, 10);
-        if (neighbour[lastIso]?.night === id) return false;
-      }
-      // The opposite side of the same week does not exist for a month border.
-      if (nums.some((n) => isAbsent(dc, n))) return false;
+    const id = neighbour[iso]?.s1;
+    if (!id) continue;
+    const dc = ctx.byId.get(id);
+    if (!dc) return false;
+    if (dc.doc.type !== 'full') continue;
+    holders.add(id);
+    if (wk.work.some((t) => dc.absent[t])) return false;
+    // A night duty on the last evening of the previous month rules out the 1st.
+    if (side === 'before' && wk.work.includes(0)) {
+      const lastIso = new Date((ctx.firstNum - 1) * 86_400_000).toISOString().slice(0, 10);
+      if (neighbour[lastIso]?.night === id) return false;
     }
+    // The opposite side of the same week does not exist for a month border.
+    if (nums.some((n) => isAbsent(dc, n))) return false;
   }
-  return true;
+  // A week that was shared there already cannot become one clinician's here.
+  return holders.size <= 1;
 }
 
 function check(label: string, inp: ScheduleInput, assignments: Assignments, neighbour: Assignments, side: 'before' | 'after'): void {

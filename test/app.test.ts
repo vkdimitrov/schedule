@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import ExcelJS from 'exceljs';
 import { buildContext } from '../src/core/context.ts';
 import { sanitizeAppData } from '../src/core/sanitize.ts';
+import { computeStats } from '../src/core/stats.ts';
 import type { AppData } from '../src/core/types.ts';
 import { emptyAppData } from '../src/core/types.ts';
 import { buildWorkbook, exportFileName, exportTitle } from '../src/main/export.ts';
@@ -14,7 +15,7 @@ import { Store } from '../src/main/store.ts';
 import { describeUpdateError } from '../src/main/update-error.ts';
 import {
   addDoctor, addGeneratedVariant, addUnavailableRange, addVacation, applyGenerated, canAddVariant, clearMonth, countPins, deleteVariant,
-  doctorUsage, groupDays, keepOnlySelected, moveDoctor, pinAll, pinDay, pinInputs, pinUntil, removeDoctor, removeUnavailableRange,
+  doctorUsage, groupDays, keepOnlySelected, moveDoctor, overtimeBeforeOf, pinAll, pinDay, pinInputs, pinUntil, removeDoctor, removeUnavailableRange,
   resetMonthNorms, restoreDoctor, scheduleInput, selectVariant, selectedVariant, setAssignment, setDayOverride, setMonthNorm,
   setUnavailableDay, setVacationDay, togglePin, updateDoctor, variantIds,
 } from '../src/renderer/actions.ts';
@@ -121,6 +122,45 @@ test('a month norm set by hand replaces only that norm, and only in that month',
   data = resetMonthNorms(setMonthNorm(setMonthNorm(data, ym, 'full', 100), ym, 'cabinet', 90), ym);
   assert.equal('norms' in data.months[ym], false);
   assert.equal(resetMonthNorms(data, ym), data);
+});
+
+test('overtime is gathered from the schedules of the earlier months of the year', () => {
+  let { data, ids } = sample();
+  const [k, a, b, c] = ids;
+  /** `count` night duties from the 1st on: 12 hours each (the rules do not matter here). */
+  const nights = (ym: string, id: string, count: number): void => {
+    for (let day = 1; day <= count; day++) data = setAssignment(data, ym, `${ym}-${String(day).padStart(2, '0')}`, 'night', id);
+  };
+  const before = (ym: string, id: string) => overtimeBeforeOf(data, ym).get(id);
+
+  // January and February 2027 have 20 working days each: a norm of 160 hours.
+  nights('2027-01', a, 14); // 168 h: 8 over
+  nights('2027-02', a, 13); // 156 h: 4 under
+  assert.equal(before('2027-01', a), undefined, 'nothing comes before January');
+  assert.deepEqual(before('2027-02', a), { period: 8, finished: 0 });
+  assert.deepEqual(before('2027-03', a), { period: 4, finished: 0 });
+  // March has no schedule: it says nothing. In May the first four months are a period that is over.
+  assert.deepEqual(before('2027-04', a), { period: 4, finished: 0 });
+  assert.deepEqual(before('2027-05', a), { period: 0, finished: 4 });
+  assert.deepEqual(before('2027-09', a), { period: 0, finished: 4 });
+  assert.equal(before('2028-01', a), undefined, 'a new year starts from nothing');
+
+  // Somebody without a shift in a scheduled month was not in the team then – unless on vacation.
+  assert.equal(before('2027-02', b), undefined);
+  data = addVacation(data, c, { from: '2027-01-04', to: '2027-01-08' });
+  assert.deepEqual(before('2027-02', c), { period: -120, finished: 0 });
+  // The cabinet doctor: 20 cabinet shifts are 120 hours, 40 under the norm; a period under the norm is not carried on.
+  for (const day of buildContext(scheduleInput(data, '2027-01')).days) if (!day.rest) data = setAssignment(data, '2027-01', day.date, 'cab', k);
+  assert.deepEqual(before('2027-02', k), { period: -40, finished: 0 });
+  assert.deepEqual(before('2027-05', k), { period: 0, finished: 0 });
+
+  // A month that is hand-corrected later changes what follows; the selected variant is the one that counts.
+  data = setAssignment(data, '2027-01', '2027-01-20', 'night', a);
+  assert.deepEqual(before('2027-02', a), { period: 20, finished: 0 });
+  // An archived doctor has no norm, and nothing to carry.
+  data = removeDoctor(data, a);
+  assert.equal(data.doctors.find((d) => d.id === a)?.archived, true);
+  assert.equal(before('2027-02', a), undefined);
 });
 
 test('marking a holiday drops the slots that no longer exist', () => {
@@ -406,8 +446,16 @@ test('the Excel export contains the grid, the days and the hours', async () => {
   const duplicated = Object.values(res.assignments).filter((day) => day.s1b).length;
   assert.equal(hours, 20 * 18 + 28 * 12 + 8 * 12 + duplicated * 6);
   // Nobody is on call in a team without residents: no column for it.
-  assert.equal(grid.getCell(3, 4 + 28 + 4).value, 'Почивни дни');
-  assert.equal(grid.getCell(3, 4 + 28 + 5).value, null);
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map((i) => grid.getCell(3, 4 + 28 + i).value), ['Часове', 'Норма', 'Разлика', 'Извънр.\nI–IV', 'Извънр.\nгодина', 'Нощни', 'Почивни дни']);
+  assert.equal(grid.getCell(3, 4 + 28 + 7).value, null);
+  // Without earlier months the overtime columns hold this month alone: the difference, and what of it is over the norm.
+  const stats = computeStats(buildContext(input), res.assignments);
+  for (const [row, id] of [[5, ids[0]], [6, ids[1]], [7, ids[2]], [10, ids[5]]] as const) {
+    const diff = stats.perDoctor.get(id)!.diff;
+    assert.equal(grid.getCell(row, 4 + 28 + 2).value, diff, `difference, row ${row}`);
+    assert.equal(grid.getCell(row, 4 + 28 + 3).value, diff, `period, row ${row}`);
+    assert.equal(grid.getCell(row, 4 + 28 + 4).value, Math.max(0, diff), `year, row ${row}`);
+  }
 
   const days = wb.getWorksheet('По дни')!;
   assert.equal(days.getCell(2, 1).value, '01.02.2027');
@@ -424,8 +472,26 @@ test('the Excel export contains the grid, the days and the hours', async () => {
   const hoursSheet = wb.getWorksheet('Часове')!;
   assert.equal(hoursSheet.getCell(2, 1).value, 'Иванова');
   assert.equal(hoursSheet.getCell(2, 3).value, 20);
-  assert.equal(hoursSheet.getCell(1, 12).value, 'Работни дни в отпуск');
-  assert.equal(hoursSheet.getCell(4, 12).value, 5);
+  assert.deepEqual([11, 12, 13, 14].map((c) => hoursSheet.getCell(1, c).value), ['Разлика', 'Извънредни\nI–IV', 'Извънредни от началото на годината', 'Работни дни в отпуск']);
+  assert.equal(hoursSheet.getCell(4, 14).value, 5);
+
+  // What the earlier months of the year bring in comes with the request.
+  const diff = stats.perDoctor.get(ids[1])!.diff;
+  const carried = new ExcelJS.Workbook();
+  await carried.xlsx.load(
+    (await buildWorkbook({ input, assignments: res.assignments, overtimeBefore: { [ids[1]]: { period: -20, finished: 7 }, [ids[3]]: { period: 30, finished: 0 } } })) as unknown as ArrayBuffer,
+  );
+  const carriedGrid = carried.getWorksheet('График')!;
+  assert.equal(carriedGrid.getCell(6, 2).value, 'Петров');
+  assert.equal(carriedGrid.getCell(6, 4 + 28 + 3).value, diff - 20);
+  assert.equal(carriedGrid.getCell(6, 4 + 28 + 4).value, 7 + Math.max(0, diff - 20));
+  const diff3 = stats.perDoctor.get(ids[3])!.diff;
+  assert.equal(carriedGrid.getCell(8, 4 + 28 + 3).value, diff3 + 30);
+  assert.equal(carriedGrid.getCell(8, 4 + 28 + 4).value, Math.max(0, diff3 + 30));
+  assert.equal(carried.getWorksheet('Часове')!.getCell(3, 12).value, diff - 20);
+  assert.equal(carried.getWorksheet('Часове')!.getCell(3, 13).value, 7 + Math.max(0, diff - 20));
+  const notes = [1, 2, 3, 4].map((back) => String(carriedGrid.getCell(carriedGrid.rowCount - back + 1, 1).value));
+  assert.ok(notes.some((text) => text.includes('„Извънр. I–IV“')), notes.join('\n'));
 });
 
 test('the Excel export shows residents, second doctors and who is on call', async () => {
@@ -458,8 +524,8 @@ test('the Excel export shows residents, second doctors and who is on call', asyn
   // 12 hours on Monday and 12 on Saturday night; on call counts no hours but has its own column.
   assert.equal(grid.getCell(8, 4 + 28).value, 24);
   assert.equal(grid.getCell(7, 4 + 28).value, 0);
-  assert.equal(grid.getCell(3, 4 + 28 + 5).value, 'На разпол.');
-  assert.equal(grid.getCell(7, 4 + 28 + 5).value, 1);
+  assert.equal(grid.getCell(3, 4 + 28 + 7).value, 'На разпол.');
+  assert.equal(grid.getCell(7, 4 + 28 + 7).value, 1);
   // The missing on-call doctor of Saturday night is listed among the gaps.
   assert.match(String(grid.getCell(9, 4 + 5).value), /Рн/);
   assert.doesNotMatch(String(grid.getCell(9, 4).value), /Рд|Рн|I²/);

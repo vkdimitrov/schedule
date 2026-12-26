@@ -1,8 +1,10 @@
 /** Pure state transitions on AppData. Every function returns a new object. */
 import { addMonths, isRestDay, isoOf, numOf, parseYm, ymKey } from '../core/calendar.ts';
 import type { ScheduleInput } from '../core/context.ts';
-import { normalizeRanges, rangesToDateRanges, referencedDoctorIds, toggleDayInRanges } from '../core/context.ts';
+import { buildContext, hasAnyAssignment, normalizeRanges, rangesToDateRanges, referencedDoctorIds, toggleDayInRanges } from '../core/context.ts';
 import type { PinInput } from '../core/model.ts';
+import type { OvertimeBefore } from '../core/overtime.ts';
+import { monthBalances, overtimeBefore } from '../core/overtime.ts';
 import type { AppData, Assignments, DateRange, DayOverride, Doctor, DoctorType, MonthData, Norms, Pins, Slot, Variant } from '../core/types.ts';
 import { MAX_VARIANTS, RESTDAY_SLOTS, WORKDAY_SLOTS, emptyMonth } from '../core/types.ts';
 
@@ -37,6 +39,22 @@ export function scheduleInput(data: AppData, ym: string): ScheduleInput {
     next: data.months[ymKey(n.year, n.month)]?.assignments,
     halfMix: data.settings.halfMix,
   };
+}
+
+/**
+ * What every doctor brings into a month from the schedules of the earlier months of its
+ * year: the balance of the four-month period so far, and the overtime of the periods
+ * that are over. Months without a schedule are left out.
+ */
+export function overtimeBeforeOf(data: AppData, ym: string): Map<string, OvertimeBefore> {
+  const { year, month } = parseYm(ym);
+  const earlier = new Map<number, Map<string, number>>();
+  for (let m = 1; m < month; m++) {
+    const key = ymKey(year, m);
+    const assignments = data.months[key]?.assignments;
+    if (assignments && hasAnyAssignment(assignments)) earlier.set(m, monthBalances(buildContext(scheduleInput(data, key)), assignments));
+  }
+  return overtimeBefore(month, earlier);
 }
 
 export function pinInputs(m: MonthData): PinInput[] {

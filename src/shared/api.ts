@@ -1,6 +1,7 @@
 /** Contract between the renderer (UI) and the main process. */
 import type { ScheduleInput } from '../core/context.ts';
 import type { PinInput } from '../core/model.ts';
+import type { OvertimeBefore } from '../core/overtime.ts';
 import type { AppData, Assignments } from '../core/types.ts';
 import type { SolveProgress, SolveResult } from '../solver/solve.ts';
 
@@ -22,6 +23,8 @@ export interface ExportRequest {
   assignments: Assignments;
   /** optional heading, e.g. the clinic's name */
   title?: string;
+  /** per doctor id: what the earlier months of the year bring into the overtime columns */
+  overtimeBefore?: Record<string, OvertimeBefore>;
 }
 
 export type ExportOutcome = { saved: true; path: string } | { saved: false; error?: string };

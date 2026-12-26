@@ -63,6 +63,13 @@ expect tr.gaps | Всичко е запълнено
 # the resident sits beside a clinician on the first shift; the on-call column is there
 expect table.grid tr:has-text("Д-р Младенов") | I²
 expect table.grid thead | Разп.
+# overtime columns: with no earlier month of the year, the period column repeats the month's difference
+expect table.grid thead | Извънр.
+eval (() => { const rows = [...document.querySelectorAll('table.grid tbody tr')].map((r) => [...r.querySelectorAll('td.stat')].map((c) => c.textContent.trim())).filter((c) => c.length >= 9); const bad = rows.filter((c) => c[2] !== c[3] || c[4] !== (c[2].startsWith('+') ? c[2].slice(1) : '0')); if (rows.length !== 8 || bad.length > 0) throw new Error(`overtime columns: ${JSON.stringify(bad)} of ${rows.length} rows`); return `${rows.length} rows with matching overtime columns`; })()
+# rule 5: every Monday–Friday week has one clinician on the first shift
+click-text По дни
+eval (() => { const runs = []; let run = null; for (const row of document.querySelectorAll('table.days tbody tr')) { if (row.classList.contains('rest')) { run = null; continue; } if (!run) runs.push((run = new Set())); run.add(row.querySelector('td:nth-child(3)').textContent.trim()); } if (runs.length < 4 || runs.some((r) => r.size !== 1)) throw new Error(`first shift per week: ${JSON.stringify(runs.map((r) => [...r]))}`); return `${runs.length} weeks, one clinician on the first shift in each`; })()
+click-text По лекари
 ss e2e-1-generated
 
 # --- nothing changes until editing is switched on

@@ -1,6 +1,6 @@
 {
   "name": "klinichen-grafik",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "productName": "Klinichen Grafik",
   "description": "График на дежурствата и смените в медицинска клиника",
   "private": true,
