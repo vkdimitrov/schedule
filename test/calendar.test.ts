@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  addMonths, daysInMonth, dowOf, isRestDay, isValidIso, isoOf, numOf, officialHolidays, orthodoxEaster, weekStartOf,
+  addMonths, daysInMonth, dowOf, isRestDay, isValidIso, isoOf, numOf, officialHolidays, orthodoxEaster, weekStartOf, workdaysIn,
 } from '../src/core/calendar.ts';
+import { buildContext } from '../src/core/context.ts';
 
 const holidayDates = (year: number): string[] => [...officialHolidays(year).keys()].sort((a, b) => a - b).map(isoOf);
 
@@ -78,4 +79,26 @@ test('rest days honour manual overrides', () => {
   assert.ok(!isRestDay(sat, { '2027-02-06': 'workday' }));
   assert.ok(isRestDay(mon, { '2027-02-08': 'holiday' }));
   assert.ok(!isRestDay(numOf('2027-03-03'), { '2027-03-03': 'workday' }));
+});
+
+test('working days of a month', () => {
+  assert.equal(workdaysIn(2027, 1, {}), 20); // 21 days from Monday to Friday, less 1 January
+  assert.equal(workdaysIn(2027, 2, {}), 20);
+  assert.equal(workdaysIn(2027, 3, {}), 22); // 23, less 3 March
+  assert.equal(workdaysIn(2027, 4, {}), 21); // 22, less Good Friday (30 April)
+  assert.equal(workdaysIn(2027, 6, {}), 22);
+  assert.equal(workdaysIn(2026, 12, {}), 20); // 23, less 24 and 25 December and the Monday after the 26th
+  const overrides = { '2027-02-10': 'holiday', '2027-02-13': 'workday', '2027-02-14': 'workday', '2027-03-01': 'holiday' } as const;
+  assert.equal(workdaysIn(2027, 2, overrides), 21);
+  assert.equal(workdaysIn(2027, 3, overrides), 21);
+
+  // The month context counts the same days.
+  for (let year = 2026; year <= 2029; year++) {
+    for (let month = 1; month <= 12; month++) {
+      const ctx = buildContext({ year, month, doctors: [], dayOverrides: overrides });
+      assert.equal(ctx.workdays, workdaysIn(year, month, overrides), `${year}-${month}`);
+      assert.equal(ctx.norms.full, ctx.workdays * 8);
+      assert.equal(ctx.norms.half, ctx.workdays * 4);
+    }
+  }
 });

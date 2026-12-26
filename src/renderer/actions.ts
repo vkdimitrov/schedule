@@ -14,10 +14,6 @@ export function monthOf(data: AppData, ym: string): MonthData {
   return data.months[ym] ?? emptyMonth();
 }
 
-export function normsOf(data: AppData, ym: string): Norms {
-  return data.months[ym]?.norms ?? data.settings.defaultNorms;
-}
-
 function withMonth(data: AppData, ym: string, fn: (m: MonthData) => MonthData): AppData {
   const current = monthOf(data, ym);
   const next = fn(current);
@@ -36,7 +32,7 @@ export function scheduleInput(data: AppData, ym: string): ScheduleInput {
     month,
     doctors: data.doctors,
     dayOverrides: data.dayOverrides,
-    norms: normsOf(data, ym),
+    norms: data.months[ym]?.norms,
     prev: data.months[ymKey(p.year, p.month)]?.assignments,
     next: data.months[ymKey(n.year, n.month)]?.assignments,
     halfMix: data.settings.halfMix,
@@ -322,8 +318,30 @@ export function clearMonth(data: AppData, ym: string, keepPinned: boolean): AppD
   });
 }
 
-export function setMonthNorms(data: AppData, ym: string, norms: Norms | undefined): AppData {
-  return withMonth(data, ym, (m) => ({ ...m, norms }));
+/**
+ * Sets a month's norm for one kind of post by hand. With `undefined` the norm follows the
+ * working days of the month again.
+ */
+export function setMonthNorm(data: AppData, ym: string, type: DoctorType, hours: number | undefined): AppData {
+  return withMonth(data, ym, (m) => {
+    if (m.norms?.[type] === hours) return m;
+    const norms: Partial<Norms> = { ...m.norms };
+    if (hours === undefined) delete norms[type];
+    else norms[type] = hours;
+    const next: MonthData = { ...m, norms };
+    if (Object.keys(norms).length === 0) delete next.norms;
+    return next;
+  });
+}
+
+/** Lets all norms of a month follow its working days again. */
+export function resetMonthNorms(data: AppData, ym: string): AppData {
+  return withMonth(data, ym, (m) => {
+    if (!m.norms) return m;
+    const next: MonthData = { ...m };
+    delete next.norms;
+    return next;
+  });
 }
 
 /**

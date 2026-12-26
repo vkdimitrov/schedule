@@ -8,15 +8,15 @@ import { buildContext, emptySlots, onCallInUse, referencedDoctorIds, typeProblem
 import { SLOT_CODE, SLOT_NAME, TYPE_GROUP, TYPE_ORDER, slotTime } from '../core/labels.ts';
 import type { ScheduleStats } from '../core/stats.ts';
 import { computeStats } from '../core/stats.ts';
-import type { Assignments, MonthData, Norms, Slot } from '../core/types.ts';
-import { ALL_SLOTS, MAX_VARIANTS, isOnCall } from '../core/types.ts';
+import type { Assignments, DoctorType, MonthData, Slot } from '../core/types.ts';
+import { ALL_SLOTS, MAX_VARIANTS, isOnCall, normsFor } from '../core/types.ts';
 import type { Violation } from '../core/validate.ts';
 import { validate } from '../core/validate.ts';
 import type { GenerateOutcome } from '../shared/api.ts';
 import {
   addGeneratedVariant, applyGenerated, canAddVariant, clearMonth, countAssigned, countPins, deleteVariant, isPinned, keepOnlySelected,
-  monthOf, pinAll, pinDay, pinInputs, pinUntil, scheduleInput, selectVariant, selectedVariant, setAssignment, setDayOverride,
-  setMonthNorms, setUnavailableDay, setVacationDay, togglePin,
+  monthOf, pinAll, pinDay, pinInputs, pinUntil, resetMonthNorms, scheduleInput, selectVariant, selectedVariant, setAssignment, setDayOverride,
+  setMonthNorm, setUnavailableDay, setVacationDay, togglePin,
 } from './actions.ts';
 import type { AppStore } from './store.ts';
 import type { AnchorRect, ToastSpec } from './ui.tsx';
@@ -248,7 +248,7 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
         </button>
       </div>
 
-      <InfoBar ctx={ctx} stats={stats} month={month} errors={errors.length} assigned={assigned} store={store} ym={ym} defaults={data.settings.defaultNorms} />
+      <InfoBar ctx={ctx} stats={stats} errors={errors.length} assigned={assigned} store={store} ym={ym} />
 
       {(assigned > 0 || hasVariants) && (
         <VariantBar
@@ -391,7 +391,7 @@ export function SchedulePage({ store, ym, toast, goDoctors, editing, setEditing 
 /* Info bar                                                            */
 /* ------------------------------------------------------------------ */
 
-function NormField({ label, value, onChange }: { label: string; value: number; onChange: (v: number) => void }) {
+function NormField({ label, value, byHand, onChange }: { label: string; value: number; byHand: boolean; onChange: (v: number) => void }) {
   const [text, setText] = useState(String(value));
   useEffect(() => setText(String(value)), [value]);
   const parsed = Number(text.replace(',', '.'));
@@ -400,7 +400,8 @@ function NormField({ label, value, onChange }: { label: string; value: number; o
     <label>
       {label}
       <input
-        class={cls('input num', !valid && 'invalid')}
+        class={cls('input num', !valid && 'invalid', byHand && 'by-hand')}
+        title={byHand ? 'Зададена на ръка за този месец' : undefined}
         inputMode="decimal"
         value={text}
         onInput={(e) => {
@@ -415,9 +416,14 @@ function NormField({ label, value, onChange }: { label: string; value: number; o
   );
 }
 
-function InfoBar({ ctx, stats, month, errors, assigned, store, ym, defaults }: { ctx: Ctx; stats: ScheduleStats; month: MonthData; errors: number; assigned: number; store: AppStore; ym: string; defaults: Norms }) {
-  const norms = ctx.norms;
-  const setNorm = (key: keyof Norms, v: number): void => store.update((d) => setMonthNorms(d, ym, { ...norms, [key]: v }), { merge: `norm-${ym}-${key}` });
+const NORM_LABEL: Record<DoctorType, string> = { full: 'пълен щат', half: 'половин щат', cabinet: 'кабинет', resident: 'специализант' };
+
+function InfoBar({ ctx, stats, errors, assigned, store, ym }: { ctx: Ctx; stats: ScheduleStats; errors: number; assigned: number; store: AppStore; ym: string }) {
+  // What the working days give; a norm that differs was set by hand for this month.
+  const auto = normsFor(ctx.workdays);
+  const types: DoctorType[] = ['full', 'half', 'cabinet'];
+  if (ctx.docs.some((dc) => dc.doc.type === 'resident')) types.push('resident');
+  const setNorm = (type: DoctorType, v: number): void => store.update((d) => setMonthNorm(d, ym, type, v === auto[type] ? undefined : v), { merge: `norm-${ym}-${type}` });
   const missing = stats.totalSlots - stats.filledSlots;
   return (
     <div class="infobar">
@@ -431,20 +437,19 @@ function InfoBar({ ctx, stats, month, errors, assigned, store, ym, defaults }: {
           </span>
         </>
       )}
-      <span class="norms">
+      <span title="Работните дни в месеца: без съботите, неделите и празниците">
+        Работни дни: <strong>{ctx.workdays}</strong>
+      </span>
+      <span class="norms" title="Нормата се смята от работните дни в месеца: 8 часа на ден за пълен щат и 4 часа за половин щат. За този месец може да се смени на ръка.">
         <strong>Норма (ч.):</strong>
-        <NormField label="пълен щат" value={norms.full} onChange={(v) => setNorm('full', v)} />
-        <NormField label="половин щат" value={norms.half} onChange={(v) => setNorm('half', v)} />
-        <NormField label="кабинет" value={norms.cabinet} onChange={(v) => setNorm('cabinet', v)} />
-        {ctx.docs.some((dc) => dc.doc.type === 'resident') && <NormField label="специализант" value={norms.resident} onChange={(v) => setNorm('resident', v)} />}
-        {month.norms && (norms.full !== defaults.full || norms.half !== defaults.half || norms.cabinet !== defaults.cabinet || norms.resident !== defaults.resident) && (
-          <button class="linkish" onClick={() => store.update((d) => setMonthNorms(d, ym, undefined))}>
-            по подразбиране
+        {types.map((type) => (
+          <NormField key={type} label={NORM_LABEL[type]} value={ctx.norms[type]} byHand={ctx.norms[type] !== auto[type]} onChange={(v) => setNorm(type, v)} />
+        ))}
+        {types.some((type) => ctx.norms[type] !== auto[type]) && (
+          <button class="linkish" title="Нормата отново да се смята от работните дни" onClick={() => store.update((d) => resetMonthNorms(d, ym))}>
+            по работни дни
           </button>
         )}
-      </span>
-      <span title="Работни дни в месеца и часове при 8-часов работен ден">
-        Работни дни: <strong>{ctx.workdays}</strong> ({ctx.workdays * 8} ч.)
       </span>
       <span title="Часовете на всички смени и дежурства в месеца (без втори лекар на I смяна и без разположение) спрямо сбора от нормите на лекарите">
         За покриване: <strong>{stats.totalHours} ч.</strong> · по норма: <strong>{fmtHours(stats.totalNorm)} ч.</strong>
@@ -596,7 +601,7 @@ function Grid({ ctx, month, stats, errorKeys, flash, selected, editable, onCall,
             <th class="stat first" title="Отработени часове за месеца">
               Часове
             </th>
-            <th class="stat" title="Месечна норма, намалена за дните в отпуск">
+            <th class="stat" title="Месечна норма, намалена с 8 часа за всеки работен ден в отпуск">
               Норма
             </th>
             <th class="stat" title="Часове над (+) или под (−) нормата">

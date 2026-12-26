@@ -137,6 +137,14 @@ export function isRestDay(num: number, overrides: Readonly<Record<string, DayOve
   return dowOf(num) >= 5 || officialHolidayName(num) !== undefined;
 }
 
+/** Working days of a month: every day that is not a Saturday, a Sunday or a holiday. */
+export function workdaysIn(year: number, month: number, overrides: Readonly<Record<string, DayOverride>>): number {
+  const first = ymdToNum(year, month, 1);
+  let count = 0;
+  for (let num = first; num < first + daysInMonth(year, month); num++) if (!isRestDay(num, overrides)) count++;
+  return count;
+}
+
 /* ------------------------------------------------------------------ */
 /* Bulgarian names                                                     */
 /* ------------------------------------------------------------------ */

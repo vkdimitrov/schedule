@@ -10,6 +10,7 @@ import { HelpPage, SettingsPage } from './settings.tsx';
 import { useAppStore } from './store.ts';
 import type { AnchorRect } from './ui.tsx';
 import { Icon, Popover, Toasts, rectOf, useToasts } from './ui.tsx';
+import { UpdateBanner, useUpdateState } from './update.tsx';
 
 type Tab = 'schedule' | 'doctors' | 'settings' | 'help';
 
@@ -73,6 +74,7 @@ function Main({ loaded }: { loaded: LoadOutcome }) {
   const [saveFailed, setSaveFailed] = useState(false);
   // Lives here so that it survives a visit to another tab.
   const [editing, setEditing] = useState(false);
+  const update = useUpdateState(loaded.data.settings.checkUpdates !== false);
 
   const setYm = useCallback((next: string) => {
     setYmState(next);
@@ -166,7 +168,7 @@ function Main({ loaded }: { loaded: LoadOutcome }) {
       </header>
 
       {saveFailed && (
-        <div class="banner" style={{ margin: '10px 18px 0' }}>
+        <div class="banner">
           <Icon name="warn" /> Промените не можаха да бъдат записани на диска. Проверете дали има свободно място и права за запис.
           <span class="spacer" />
           <button
@@ -183,9 +185,11 @@ function Main({ loaded }: { loaded: LoadOutcome }) {
         </div>
       )}
 
+      <UpdateBanner state={update} />
+
       {tab === 'schedule' && <SchedulePage store={store} ym={ym} toast={toast} goDoctors={() => setTab('doctors')} editing={editing} setEditing={setEditing} />}
       {tab === 'doctors' && <DoctorsPage store={store} />}
-      {tab === 'settings' && <SettingsPage store={store} dataPath={loaded.dataPath} version={loaded.version} toast={toast} />}
+      {tab === 'settings' && <SettingsPage store={store} dataPath={loaded.dataPath} version={loaded.version} update={update} toast={toast} />}
       {tab === 'help' && <HelpPage />}
 
       {picker && (

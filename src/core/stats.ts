@@ -7,7 +7,7 @@ import { SLOT_HOURS, isOnCall } from './types.ts';
 export interface DoctorStats {
   id: string;
   hours: number;
-  /** monthly norm, already reduced for vacation */
+  /** monthly norm, less 8 hours for every workday on vacation */
   norm: number;
   /** hours - norm */
   diff: number;

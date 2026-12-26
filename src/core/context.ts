@@ -4,7 +4,7 @@
  */
 import { daysInMonth, dowOf, isRestDay, isValidIso, isoOf, numOf, officialHolidayName, weekStartOf, ymKey, ymdToNum } from './calendar.ts';
 import type { Assignments, DateRange, DayAssignment, DayOverride, Doctor, DoctorType, DutyMix, Norms, Slot } from './types.ts';
-import { DEFAULT_HALF_MIX, RESTDAY_SLOTS, WORKDAY_SLOTS, isOnCall, supervisedBy } from './types.ts';
+import { DEFAULT_HALF_MIX, RESTDAY_SLOTS, VACATION_DAY_HOURS, WORKDAY_SLOTS, isOnCall, normsFor, supervisedBy } from './types.ts';
 
 export interface ScheduleInput {
   year: number;
@@ -12,7 +12,8 @@ export interface ScheduleInput {
   month: number;
   doctors: Doctor[];
   dayOverrides: Record<string, DayOverride>;
-  norms: Norms;
+  /** Monthly norms set by hand; the others follow from the working days of the month. */
+  norms?: Partial<Norms>;
   /** Schedules of the adjacent months, when they exist. */
   prev?: Assignments;
   next?: Assignments;
@@ -60,8 +61,9 @@ export interface DocCtx {
   off: boolean[];
   /** vac || prot || off */
   absent: boolean[];
-  /** monthly norm in hours, already reduced for vacation */
+  /** monthly norm in hours, less 8 hours for every workday on vacation (never below zero) */
   norm: number;
+  /** workdays of the month on vacation */
   vacWorkdays: number;
   /** absence lookups for arbitrary day numbers (needed across month borders) */
   vacRanges: Array<[number, number]>;
@@ -83,9 +85,10 @@ export interface Ctx {
   /** type of every doctor on file, including archived ones that are not in `docs` */
   typeOf: Map<string, DoctorType>;
   overrides: Record<string, DayOverride>;
-  norms: Norms;
   /** number of workdays in the month */
   workdays: number;
+  /** monthly norms before vacations: 8 (half-time: 4) hours for every workday, unless set by hand */
+  norms: Norms;
   /** per day: an active cabinet doctor is at work, so clinicians may not take the cabinet */
   cabCovered: boolean[];
   /** adjacent months' schedules; undefined when they hold no assignment at all */
@@ -165,10 +168,6 @@ function protectedDays(vacRanges: ReadonlyArray<readonly [number, number]>, over
   return out;
 }
 
-export function normFor(norms: Norms, type: DoctorType): number {
-  return norms[type];
-}
-
 /**
  * @param includeArchived ids of archived doctors that must still appear (because an
  *        existing schedule references them)
@@ -221,6 +220,12 @@ export function buildContext(input: ScheduleInput, includeArchived?: ReadonlySet
     });
   }
 
+  const norms = normsFor(workdays);
+  for (const type of Object.keys(norms) as DoctorType[]) {
+    const byHand = input.norms?.[type];
+    if (byHand !== undefined) norms[type] = byHand;
+  }
+
   const docs: DocCtx[] = [];
   const byId = new Map<string, DocCtx>();
   const typeOf = new Map<string, DoctorType>();
@@ -257,8 +262,7 @@ export function buildContext(input: ScheduleInput, includeArchived?: ReadonlySet
       dc.absent.push(vac || prot || off);
       if (vac && !days[idx].rest) dc.vacWorkdays++;
     }
-    const base = normFor(input.norms, doc.type);
-    dc.norm = workdays > 0 ? (base * (workdays - dc.vacWorkdays)) / workdays : base;
+    dc.norm = Math.max(0, norms[doc.type] - VACATION_DAY_HOURS * dc.vacWorkdays);
     docs.push(dc);
     byId.set(doc.id, dc);
   }
@@ -280,8 +284,8 @@ export function buildContext(input: ScheduleInput, includeArchived?: ReadonlySet
     byId,
     typeOf,
     overrides,
-    norms: input.norms,
     workdays,
+    norms,
     cabCovered,
     prev: hasAnyAssignment(input.prev) ? input.prev : undefined,
     next: hasAnyAssignment(input.next) ? input.next : undefined,

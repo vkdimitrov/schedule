@@ -57,7 +57,7 @@ export interface Doctor {
   id: string;
   name: string;
   type: DoctorType;
-  /** Отпуски: намаляват нормата, пазят съседните уикенди. */
+  /** Отпуски: всеки работен ден намалява нормата с 8 часа; пазят съседните уикенди. */
   vacations: DateRange[];
   /** Отделни дати, в които лекарят не може да работи (без отражение върху нормата). */
   unavailable: string[];
@@ -67,6 +67,7 @@ export interface Doctor {
 
 export type DayOverride = 'holiday' | 'workday';
 
+/** Monthly norm in hours for each kind of post. */
 export interface Norms {
   full: number;
   half: number;
@@ -74,7 +75,24 @@ export interface Norms {
   resident: number;
 }
 
-export const DEFAULT_NORMS: Norms = { full: 160, half: 80, cabinet: 160, resident: 160 };
+/** Hours of one working day: 8 on a full-time post, 4 on a half-time one. */
+export const HOURS_PER_WORKDAY: Readonly<Norms> = { full: 8, half: 4, cabinet: 8, resident: 8 };
+
+/**
+ * A working day on vacation counts as a full working day whatever the post: it takes 8 hours
+ * off the monthly norm, for a half-time doctor too (the 4 hours only make up the month's norm).
+ */
+export const VACATION_DAY_HOURS = 8;
+
+/** The monthly norms of a month with that many working days. */
+export function normsFor(workdays: number): Norms {
+  return {
+    full: workdays * HOURS_PER_WORKDAY.full,
+    half: workdays * HOURS_PER_WORKDAY.half,
+    cabinet: workdays * HOURS_PER_WORKDAY.cabinet,
+    resident: workdays * HOURS_PER_WORKDAY.resident,
+  };
+}
 
 /** slot -> doctor id (null/missing = unfilled) */
 export type DayAssignment = Partial<Record<Slot, string | null>>;
@@ -94,8 +112,8 @@ export interface Variant {
 }
 
 export interface MonthData {
-  /** Monthly norm override; falls back to settings.defaultNorms. */
-  norms?: Norms;
+  /** Norms set by hand for this month; the others follow from its working days. */
+  norms?: Partial<Norms>;
   /** The selected variant: the schedule that is shown, edited, exported and continued by the adjacent months. */
   assignments: Assignments;
   pins: Pins;
@@ -119,21 +137,25 @@ export const DEFAULT_HALF_MIX: DutyMix = { day: 2, night: 5 };
 export const MAX_VARIANTS = 8;
 
 export interface Settings {
-  defaultNorms: Norms;
   /** Upper bound (seconds) for one schedule generation. */
   solveSeconds: number;
   /** Shown as a heading in the Excel export. */
   clinicName?: string;
   /** Preferred day : night duty mix of half-time doctors (a recommendation; 0 : 0 turns it off). */
   halfMix?: DutyMix;
+  /** false: do not look for a newer version of the program at startup (it does, unless turned off). */
+  checkUpdates?: boolean;
 }
 
 /** Seconds one schedule generation may take, unless changed in the settings. */
 export const DEFAULT_SOLVE_SECONDS = 60;
 
 export interface AppData {
-  /** 2: the default generation time became 60 s (it was 20 s in version 1) */
-  version: 2;
+  /**
+   * 2: the default generation time became 60 s (it was 20 s in version 1)
+   * 3: the monthly norms follow the working days (before, they were a setting: 160 / 80 hours)
+   */
+  version: 3;
   doctors: Doctor[];
   /** key: YYYY-MM */
   months: Record<string, MonthData>;
@@ -144,11 +166,11 @@ export interface AppData {
 
 export function emptyAppData(): AppData {
   return {
-    version: 2,
+    version: 3,
     doctors: [],
     months: {},
     dayOverrides: {},
-    settings: { defaultNorms: { ...DEFAULT_NORMS }, solveSeconds: DEFAULT_SOLVE_SECONDS },
+    settings: { solveSeconds: DEFAULT_SOLVE_SECONDS },
   };
 }
 

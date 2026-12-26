@@ -1,6 +1,6 @@
 {
   "name": "klinichen-grafik",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "productName": "Klinichen Grafik",
   "description": "График на дежурствата и смените в медицинска клиника",
   "private": true,
@@ -21,6 +21,7 @@
     "@types/node": "^22.20.8",
     "electron": "^45.8.2",
     "electron-builder": "^26.18.0",
+    "electron-updater": "^6.8.11",
     "esbuild": "^0.28.2",
     "exceljs": "^4.4.0",
     "highs": "^1.16.1",
@@ -35,6 +36,14 @@
       "output": "release",
       "buildResources": "assets"
     },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "vkdimitrov",
+        "repo": "schedule",
+        "releaseType": "release"
+      }
+    ],
     "files": [
       "dist/**/*",
       "!dist/**/*.map",

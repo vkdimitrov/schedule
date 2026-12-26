@@ -3,7 +3,6 @@ import loadHighs from 'highs';
 import type { Highs } from 'highs';
 import type { ScheduleInput } from '../src/core/context.ts';
 import type { DateRange, Doctor, DoctorType } from '../src/core/types.ts';
-import { DEFAULT_NORMS } from '../src/core/types.ts';
 
 let highsPromise: Promise<Highs> | undefined;
 
@@ -27,7 +26,7 @@ export function team(full: number, half: number, cabinet = 1, resident = 0): Doc
 }
 
 export function input(year: number, month: number, doctors: Doctor[], extra: Partial<ScheduleInput> = {}): ScheduleInput {
-  return { year, month, doctors, dayOverrides: {}, norms: { ...DEFAULT_NORMS }, ...extra };
+  return { year, month, doctors, dayOverrides: {}, ...extra };
 }
 
 export function vac(from: string, to: string): DateRange {

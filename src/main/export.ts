@@ -5,8 +5,8 @@ import { buildContext, emptySlots, onCallInUse, referencedDoctorIds } from '../c
 import type { Ctx, DocCtx } from '../core/context.ts';
 import { SLOT_CODE, SLOT_NAME, SLOT_NAME_LC, TYPE_ORDER, TYPE_SHORT, VACATION_CODE, slotTime } from '../core/labels.ts';
 import { computeStats } from '../core/stats.ts';
-import type { Assignments, Slot } from '../core/types.ts';
-import { ALL_SLOTS, isOnCall } from '../core/types.ts';
+import type { Assignments, DoctorType, Slot } from '../core/types.ts';
+import { ALL_SLOTS, VACATION_DAY_HOURS, isOnCall } from '../core/types.ts';
 import type { ExportRequest } from '../shared/api.ts';
 
 const COLOR = {
@@ -87,6 +87,19 @@ export function exportTitle(year: number, month: number, clinicName?: string): s
 
 export function exportFileName(year: number, month: number): string {
   return `График-${year}-${String(month).padStart(2, '0')}.xlsx`;
+}
+
+/** The working days of the month and the norms they give (or that were set by hand), for the kinds of post in the team. */
+export function normNote(ctx: Ctx): string {
+  const has = (type: DoctorType): boolean => ctx.docs.some((dc) => dc.active && dc.doc.type === type);
+  const fullTime = has('full') || has('cabinet') || has('resident');
+  const parts: string[] = [];
+  if (fullTime) parts.push(`пълен щат ${round1(ctx.norms.full)} ч.`);
+  if (has('half')) parts.push(`половин щат ${round1(ctx.norms.half)} ч.`);
+  if (has('cabinet') && ctx.norms.cabinet !== ctx.norms.full) parts.push(`кабинетен лекар ${round1(ctx.norms.cabinet)} ч.`);
+  if (has('resident') && ctx.norms.resident !== ctx.norms.full) parts.push(`специализант ${round1(ctx.norms.resident)} ч.`);
+  const norm = parts.length > 0 ? ` Норма: ${parts.join(', ')}; всеки работен ден в отпуск я намалява с ${VACATION_DAY_HOURS} ч.` : '';
+  return `Работни дни в месеца: ${ctx.workdays}.${norm}`;
 }
 
 function slotsOf(a: Assignments, date: string, id: string, slots: readonly Slot[]): Slot[] {
@@ -240,7 +253,7 @@ function gridSheet(wb: ExcelJS.Workbook, ctx: Ctx, a: Assignments, title: string
   row++;
   ws.mergeCells(row, 1, row, lastCol);
   const note = ws.getCell(row, 1);
-  note.value = `Изготвен на ${fmtFull(Math.floor(Date.now() / 86_400_000))}. Нормата е намалена пропорционално за дните в отпуск.`;
+  note.value = `Изготвен на ${fmtFull(Math.floor(Date.now() / 86_400_000))}. ${normNote(ctx)}`;
   note.font = { name: FONT, size: 9, color: { argb: COLOR.muted } };
 }
 

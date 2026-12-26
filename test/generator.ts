@@ -10,7 +10,7 @@ import type { Ctx, DocCtx, ScheduleInput } from '../src/core/context.ts';
 import { emptySlots, isAbsent, typeProblem } from '../src/core/context.ts';
 import type { PinInput } from '../src/core/model.ts';
 import type { Assignments, DayOverride, OnCallSlot, Slot } from '../src/core/types.ts';
-import { DAYTIME_SLOTS, DEFAULT_NORMS, onCallFor } from '../src/core/types.ts';
+import { DAYTIME_SLOTS, onCallFor } from '../src/core/types.ts';
 import type { Violation } from '../src/core/validate.ts';
 import { doc } from './helpers.ts';
 
@@ -53,7 +53,7 @@ export function randomInstance(rng: Rng): ScheduleInput {
   if (rng() < 0.25) dayOverrides[isoOf(first + int(rng, 0, n - 1))] = 'holiday';
   if (rng() < 0.08) dayOverrides[isoOf(first + int(rng, 0, n - 1))] = 'workday';
 
-  return { year, month, doctors, dayOverrides, norms: { ...DEFAULT_NORMS } };
+  return { year, month, doctors, dayOverrides };
 }
 
 export function randomValidSchedule(ctx: Ctx, rng: Rng, emptyProb: number): Assignments {

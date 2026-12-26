@@ -1,4 +1,4 @@
-/** Electron main process: window, persistence, solver process, Excel export. */
+/** Electron main process: window, persistence, solver process, Excel export, updates. */
 import fs from 'node:fs';
 import path from 'node:path';
 import { BrowserWindow, Menu, app, dialog, ipcMain, screen, shell, utilityProcess } from 'electron';
@@ -9,6 +9,7 @@ import type { ExportOutcome, ExportRequest, GenerateOutcome, GenerateRequest, Lo
 import type { SolveProgress, SolveResult } from '../solver/solve.ts';
 import { buildWorkbook, exportFileName } from './export.ts';
 import { Store } from './store.ts';
+import { initUpdater } from './updater.ts';
 
 const APP_TITLE = 'Клиничен график';
 
@@ -228,6 +229,9 @@ if (!app.requestSingleInstanceLock()) {
     store = new Store(app.getPath('userData'));
     Menu.setApplicationMenu(null);
     registerIpc();
+    initUpdater((state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('updateState', state);
+    });
     createWindow();
   });
 

@@ -1,20 +1,24 @@
 /** Brings data read from disk (or from a backup file) into a well-formed AppData. */
-import { isValidIso } from './calendar.ts';
+import { isValidIso, parseYm, workdaysIn } from './calendar.ts';
 import type { AppData, Assignments, DateRange, DayOverride, Doctor, DoctorType, MonthData, Norms, Pins, Slot, Variant } from './types.ts';
-import { ALL_SLOTS, DEFAULT_NORMS, MAX_VARIANTS, emptyAppData } from './types.ts';
+import { ALL_SLOTS, MAX_VARIANTS, emptyAppData, normsFor } from './types.ts';
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-function norms(raw: unknown, fallback: Norms): Norms {
-  if (!isObject(raw)) return { ...fallback };
-  const num = (v: unknown, def: number): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 744 ? v : def);
-  return {
-    full: num(raw.full, fallback.full),
-    half: num(raw.half, fallback.half),
-    cabinet: num(raw.cabinet, fallback.cabinet),
-    // Missing in data written before residents existed.
-    resident: num(raw.resident, fallback.resident),
-  };
+const TYPES: readonly DoctorType[] = ['full', 'half', 'cabinet', 'resident'];
+
+/** The monthly norms that were a setting until version 3 of the data. */
+const OLD_DEFAULT_NORMS: Norms = { full: 160, half: 80, cabinet: 160, resident: 160 };
+
+/** The well-formed entries of a set of norms (0–744 hours). */
+function norms(raw: unknown): Partial<Norms> {
+  const out: Partial<Norms> = {};
+  if (!isObject(raw)) return out;
+  for (const type of TYPES) {
+    const v = raw[type];
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 744) out[type] = v;
+  }
+  return out;
 }
 
 function doctor(raw: unknown, seen: Set<string>): Doctor | null {
@@ -66,7 +70,8 @@ const isVariantId = (v: unknown): v is number => typeof v === 'number' && Number
 function month(raw: unknown): MonthData | null {
   if (!isObject(raw)) return null;
   const out: MonthData = schedule(raw);
-  if (isObject(raw.norms)) out.norms = norms(raw.norms, DEFAULT_NORMS);
+  const byHand = norms(raw.norms);
+  if (Object.keys(byHand).length > 0) out.norms = byHand;
 
   const selected = isVariantId(raw.variantId) ? raw.variantId : 1;
   const others: Variant[] = [];
@@ -83,17 +88,35 @@ function month(raw: unknown): MonthData | null {
   return out;
 }
 
+/**
+ * Until version 3 the norms were a setting, and a month whose norm was changed kept all four
+ * of its norms. Now the norm follows the working days, and a month keeps only what was set by
+ * hand: of the old values, those that differ from the old setting (a choice made for that
+ * month) and from what the working days give anyway.
+ */
+function normsSetByHand(stored: Partial<Norms>, oldDefaults: Norms, workdays: number): Partial<Norms> {
+  const auto = normsFor(workdays);
+  const out: Partial<Norms> = {};
+  for (const type of TYPES) {
+    const v = stored[type];
+    if (v !== undefined && v !== oldDefaults[type] && v !== auto[type]) out[type] = v;
+  }
+  return out;
+}
+
 export function sanitizeAppData(raw: unknown): AppData {
   const out = emptyAppData();
   if (!isObject(raw)) return out;
+  /** Version of the data as written; files of version 1 carry no number. */
+  const written = typeof raw.version === 'number' ? raw.version : 1;
 
   if (isObject(raw.settings)) {
-    out.settings.defaultNorms = norms(raw.settings.defaultNorms, DEFAULT_NORMS);
     const secs = raw.settings.solveSeconds;
     // Data written by version 1 holds its old default of 20 s, not a choice: let the new default apply.
-    const oldDefault = raw.version !== 2 && secs === 20;
+    const oldDefault = written < 2 && secs === 20;
     if (typeof secs === 'number' && Number.isFinite(secs) && !oldDefault) out.settings.solveSeconds = Math.min(300, Math.max(3, Math.round(secs)));
     if (typeof raw.settings.clinicName === 'string') out.settings.clinicName = raw.settings.clinicName.slice(0, 200);
+    if (raw.settings.checkUpdates === false) out.settings.checkUpdates = false;
     const mix = raw.settings.halfMix;
     if (isObject(mix)) {
       const part = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 20;
@@ -109,17 +132,25 @@ export function sanitizeAppData(raw: unknown): AppData {
     }
   }
 
-  if (isObject(raw.months)) {
-    for (const [ym, m] of Object.entries(raw.months)) {
-      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) continue;
-      const md = month(m);
-      if (md) out.months[ym] = md;
-    }
-  }
-
   if (isObject(raw.dayOverrides)) {
     for (const [date, ov] of Object.entries(raw.dayOverrides)) {
       if (isValidIso(date) && (ov === 'holiday' || ov === 'workday')) out.dayOverrides[date] = ov as DayOverride;
+    }
+  }
+
+  if (isObject(raw.months)) {
+    const oldDefaults = { ...OLD_DEFAULT_NORMS, ...norms(isObject(raw.settings) ? raw.settings.defaultNorms : undefined) };
+    for (const [ym, m] of Object.entries(raw.months)) {
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) continue;
+      const md = month(m);
+      if (!md) continue;
+      if (md.norms && written < 3) {
+        const { year, month: mon } = parseYm(ym);
+        const byHand = normsSetByHand(md.norms, oldDefaults, workdaysIn(year, mon, out.dayOverrides));
+        if (Object.keys(byHand).length > 0) md.norms = byHand;
+        else delete md.norms;
+      }
+      out.months[ym] = md;
     }
   }
   return out;

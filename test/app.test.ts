@@ -5,16 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import ExcelJS from 'exceljs';
+import { buildContext } from '../src/core/context.ts';
 import { sanitizeAppData } from '../src/core/sanitize.ts';
 import type { AppData } from '../src/core/types.ts';
 import { emptyAppData } from '../src/core/types.ts';
 import { buildWorkbook, exportFileName, exportTitle } from '../src/main/export.ts';
 import { Store } from '../src/main/store.ts';
+import { describeUpdateError } from '../src/main/update-error.ts';
 import {
   addDoctor, addGeneratedVariant, addUnavailableRange, addVacation, applyGenerated, canAddVariant, clearMonth, countPins, deleteVariant,
   doctorUsage, groupDays, keepOnlySelected, moveDoctor, pinAll, pinDay, pinInputs, pinUntil, removeDoctor, removeUnavailableRange,
-  restoreDoctor, scheduleInput, selectVariant, selectedVariant, setAssignment, setDayOverride, setMonthNorms, setUnavailableDay,
-  setVacationDay, togglePin, updateDoctor, variantIds,
+  resetMonthNorms, restoreDoctor, scheduleInput, selectVariant, selectedVariant, setAssignment, setDayOverride, setMonthNorm,
+  setUnavailableDay, setVacationDay, togglePin, updateDoctor, variantIds,
 } from '../src/renderer/actions.ts';
 import { solveSchedule } from '../src/solver/solve.ts';
 import { getHighs } from './helpers.ts';
@@ -89,9 +91,36 @@ test('schedule edits: assign, lock, clear', () => {
   assert.deepEqual(kept.months[ym].assignments, {}, 'nothing locked, nothing kept');
   assert.deepEqual(clearMonth(data, ym, false).months[ym].assignments, {});
 
-  data = setMonthNorms(data, ym, { full: 168, half: 84, cabinet: 168, resident: 168 });
-  assert.equal(scheduleInput(data, ym).norms.full, 168);
-  assert.equal(scheduleInput(data, '2027-03').norms.full, 160);
+});
+
+test('a month norm set by hand replaces only that norm, and only in that month', () => {
+  let { data } = sample();
+  const ym = '2027-02';
+  const normsOf = (month: string) => buildContext(scheduleInput(data, month)).norms;
+  // February 2027 has 20 working days, March 22 (3 March is a holiday).
+  assert.deepEqual(normsOf(ym), { full: 160, half: 80, cabinet: 160, resident: 160 });
+  assert.deepEqual(normsOf('2027-03'), { full: 176, half: 88, cabinet: 176, resident: 176 });
+
+  data = setMonthNorm(data, ym, 'resident', 120);
+  assert.deepEqual(data.months[ym].norms, { resident: 120 });
+  assert.deepEqual(normsOf(ym), { full: 160, half: 80, cabinet: 160, resident: 120 });
+  assert.deepEqual(normsOf('2027-03'), { full: 176, half: 88, cabinet: 176, resident: 176 });
+
+  // The other norms keep following the working days.
+  data = setDayOverride(data, '2027-02-10', 'holiday');
+  assert.deepEqual(normsOf(ym), { full: 152, half: 76, cabinet: 152, resident: 120 });
+
+  const same = setMonthNorm(data, ym, 'resident', 120);
+  assert.equal(same, data, 'nothing changed: no new state, no undo step');
+  data = setMonthNorm(data, ym, 'half', 60);
+  data = setMonthNorm(data, ym, 'resident', undefined);
+  assert.deepEqual(data.months[ym].norms, { half: 60 });
+  data = setMonthNorm(data, ym, 'half', undefined);
+  assert.equal('norms' in data.months[ym], false);
+
+  data = resetMonthNorms(setMonthNorm(setMonthNorm(data, ym, 'full', 100), ym, 'cabinet', 90), ym);
+  assert.equal('norms' in data.months[ym], false);
+  assert.equal(resetMonthNorms(data, ym), data);
 });
 
 test('marking a holiday drops the slots that no longer exist', () => {
@@ -241,12 +270,13 @@ test('sanitising repairs or drops malformed data', () => {
   assert.deepEqual(clean.doctors[1], { id: 'b', name: '', type: 'full', vacations: [], unavailable: [] });
   assert.deepEqual(clean.months['2027-02'].assignments, { '2027-02-01': { s1: 'a' } });
   assert.deepEqual(clean.months['2027-02'].pins, { '2027-02-01': ['s1'] });
-  // The resident's norm is missing in data written before residents existed.
-  assert.deepEqual(clean.months['2027-02'].norms, { full: 160, half: 90, cabinet: 160, resident: 160 });
+  // Of the month's norms only the well-formed one that was set by hand stays.
+  assert.deepEqual(clean.months['2027-02'].norms, { half: 90 });
   assert.deepEqual(Object.keys(clean.months), ['2027-02']);
   assert.deepEqual(clean.dayOverrides, { '2027-02-03': 'holiday' });
   assert.equal(clean.settings.solveSeconds, 300);
-  assert.equal(clean.settings.defaultNorms.full, 160);
+  assert.equal('defaultNorms' in clean.settings, false);
+  assert.equal(clean.version, 3);
   assert.equal(clean.settings.clinicName, 'Клиника');
   assert.deepEqual(clean.settings.halfMix, { day: 3, night: 4 });
   assert.equal(sanitizeAppData({ settings: { halfMix: { day: -1, night: 5 } } }).settings.halfMix, undefined);
@@ -262,6 +292,48 @@ test('sanitising repairs or drops malformed data', () => {
   assert.deepEqual(sanitizeAppData('text'), emptyAppData());
   // Clean data survives a round trip unchanged.
   assert.deepEqual(sanitizeAppData(JSON.parse(JSON.stringify(clean))), clean);
+});
+
+test('data of older versions: the norms follow the working days, a norm chosen for a month stays', () => {
+  const month = (norms: Record<string, number>) => ({ assignments: {}, pins: {}, norms });
+  // Version 2 kept all four norms of a month once one of them was changed. March 2027 has 22 working days.
+  const v2 = sanitizeAppData({
+    version: 2,
+    doctors: [],
+    dayOverrides: {},
+    settings: { solveSeconds: 60, defaultNorms: { full: 160, half: 80, cabinet: 160, resident: 160 } },
+    months: {
+      '2027-03': month({ full: 160, half: 80, cabinet: 160, resident: 120 }),
+      // Written before residents existed; nothing differs from the old setting.
+      '2027-05': month({ full: 160, half: 80, cabinet: 160 }),
+      // June 2027 has 22 working days too: the 176 hours typed in by hand are what they give anyway.
+      '2027-06': month({ full: 176, half: 80, cabinet: 160, resident: 160 }),
+    },
+  });
+  assert.equal(v2.version, 3);
+  assert.deepEqual(v2.months['2027-03'].norms, { resident: 120 });
+  assert.deepEqual(buildContext(scheduleInput(v2, '2027-03')).norms, { full: 176, half: 88, cabinet: 176, resident: 120 });
+  assert.equal('norms' in v2.months['2027-05'], false);
+  assert.equal('norms' in v2.months['2027-06'], false);
+  assert.deepEqual(buildContext(scheduleInput(v2, '2027-06')).norms, { full: 176, half: 88, cabinet: 176, resident: 176 });
+
+  // The old setting was changed: values equal to it were not a choice for the month either.
+  const custom = sanitizeAppData({
+    version: 2,
+    settings: { defaultNorms: { full: 150, half: 75, cabinet: 150, resident: 150 } },
+    months: { '2027-03': month({ full: 150, half: 75, cabinet: 140, resident: 150 }), '2027-04': month({ full: 176, half: 75, cabinet: 150, resident: 150 }) },
+  });
+  assert.deepEqual(custom.months['2027-03'].norms, { cabinet: 140 });
+  // April 2027 has 21 working days (168 hours), so the 176 hours were a choice.
+  assert.deepEqual(custom.months['2027-04'].norms, { full: 176 });
+  assert.deepEqual(sanitizeAppData({ version: 2, months: { '2027-03': month({ full: 176, half: 80, cabinet: 160, resident: 160 }) } }).months['2027-03'].norms, undefined);
+
+  // Version 3 holds only what was set by hand: kept as it is, whatever the value.
+  const v3 = sanitizeAppData({ version: 3, settings: { solveSeconds: 20 }, months: { '2027-03': month({ full: 160, resident: 176 }) } });
+  assert.deepEqual(v3.months['2027-03'].norms, { full: 160, resident: 176 });
+  assert.equal(v3.settings.solveSeconds, 20, 'a generation time chosen in a later version is kept');
+  assert.equal(sanitizeAppData({ settings: { solveSeconds: 20 } }).settings.solveSeconds, 60, 'the old default of version 1 is not');
+  assert.equal(sanitizeAppData(JSON.parse(JSON.stringify(v3))).months['2027-03'].norms?.full, 160);
 });
 
 test('the store writes atomically, keeps a backup and survives a damaged file', async () => {
@@ -404,4 +476,27 @@ test('the Excel export shows residents, second doctors and who is on call', asyn
   assert.equal(hoursSheet.getCell(4, 9).value, 1);
   assert.equal(hoursSheet.getCell(5, 5).value, 1);
   assert.equal(hoursSheet.getCell(5, 10).value, 24);
+});
+
+test('failures of the update are told in plain words', () => {
+  const coded = (message: string, extra: Record<string, unknown>): Error => Object.assign(new Error(message), extra);
+  const offline = 'Няма връзка с интернет или страницата с изданията не е достъпна.';
+  assert.equal(describeUpdateError(new Error('net::ERR_INTERNET_DISCONNECTED'), false), offline);
+  assert.equal(describeUpdateError(new Error('net::ERR_CONNECTION_REFUSED'), true), offline);
+  assert.equal(describeUpdateError(new Error('getaddrinfo ENOTFOUND github.com'), false), offline);
+
+  // The latest release carries no latest.yml, or there is no release at all.
+  const noData = 'В последното издание няма данни за обновяване.';
+  assert.equal(describeUpdateError(coded('Cannot find latest.yml in the latest release artifacts (https://…): HttpError: 404', { code: 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' }), false), noData);
+  assert.equal(describeUpdateError(coded('HTTP error: Not Found', { statusCode: 404, code: 'HTTP_ERROR_404' }), false), noData);
+  assert.equal(describeUpdateError(coded('No published versions on GitHub', { code: 'ERR_UPDATER_NO_PUBLISHED_VERSIONS' }), false), noData);
+
+  // The installer named by latest.yml is not among the release's files, or arrived damaged.
+  assert.equal(describeUpdateError(new Error('Cannot download "https://github.com/o/r/releases/download/v1.3.0/Setup-1.3.0.exe", status 404: Not Found'), true), 'Файлът на новата версия липсва в изданието.');
+  assert.equal(describeUpdateError(coded('sha512 checksum mismatch, expected a, got b', { code: 'ERR_CHECKSUM_MISMATCH' }), true), 'Изтегленият файл е повреден.');
+
+  // Anything else: the first line of what the library says, not a wall of text.
+  assert.equal(describeUpdateError(new Error('Something else\n    at stack (file.js:1:2)'), false), 'Something else');
+  assert.equal(describeUpdateError('plain text', true), 'plain text');
+  assert.equal(describeUpdateError(new Error('x'.repeat(500)), false).length, 200);
 });

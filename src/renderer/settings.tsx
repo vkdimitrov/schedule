@@ -1,11 +1,13 @@
 /** Settings and the plain-language description of the rules. */
 import { useEffect, useState } from 'preact/hooks';
 import { SLOT_CODE, SLOT_NAME, slotTime } from '../core/labels.ts';
-import type { AppData, Norms, Settings } from '../core/types.ts';
-import { ALL_SLOTS, DEFAULT_HALF_MIX, DEFAULT_NORMS, isOnCall } from '../core/types.ts';
+import type { AppData, Settings } from '../core/types.ts';
+import { ALL_SLOTS, DEFAULT_HALF_MIX, HOURS_PER_WORKDAY, VACATION_DAY_HOURS, isOnCall } from '../core/types.ts';
+import type { UpdateState } from '../shared/api.ts';
 import type { AppStore } from './store.ts';
 import type { ToastSpec } from './ui.tsx';
 import { Icon, Modal } from './ui.tsx';
+import { UpdateCard } from './update.tsx';
 
 /** Choices for the generation time; the default is 60. */
 const SOLVE_SECONDS = [20, 40, 60, 120, 240];
@@ -34,11 +36,10 @@ function NumberField({ value, min, max, integer, label, onChange }: { value: num
   );
 }
 
-export function SettingsPage({ store, dataPath, version, toast }: { store: AppStore; dataPath: string; version: string; toast: (spec: ToastSpec) => void }) {
+export function SettingsPage({ store, dataPath, version, update, toast }: { store: AppStore; dataPath: string; version: string; update: UpdateState; toast: (spec: ToastSpec) => void }) {
   const settings = store.data.settings;
   const [restoring, setRestoring] = useState<AppData | null>(null);
   const set = (patch: Partial<Settings>, merge?: string): void => store.update((d) => ({ ...d, settings: { ...d.settings, ...patch } }), merge ? { merge } : undefined);
-  const setNorm = (key: keyof Norms, v: number): void => set({ defaultNorms: { ...settings.defaultNorms, [key]: v } }, `default-norm-${key}`);
   const mix = settings.halfMix ?? DEFAULT_HALF_MIX;
 
   const backup = async (): Promise<void> => {
@@ -73,30 +74,18 @@ export function SettingsPage({ store, dataPath, version, toast }: { store: AppSt
         </div>
 
         <div class="card">
-          <h3>Месечна норма по подразбиране</h3>
-          <p class="desc">Часовете са цел, а не твърда граница: програмата разпределя часовете справедливо, възможно най-близо до нормата. За отделен месец нормата може да се смени направо в графика. Всеки работен ден в отпуск намалява нормата пропорционално.</p>
-          <div class="field-row">
-            <label>
-              Клиницист, пълен щат <NumberField value={settings.defaultNorms.full} min={0} max={744} onChange={(v) => setNorm('full', v)} /> ч.
-            </label>
-            <label>
-              Клиницист, половин щат <NumberField value={settings.defaultNorms.half} min={0} max={744} onChange={(v) => setNorm('half', v)} /> ч.
-            </label>
-            <label>
-              Кабинетен лекар <NumberField value={settings.defaultNorms.cabinet} min={0} max={744} onChange={(v) => setNorm('cabinet', v)} /> ч.
-            </label>
-            <label>
-              Специализант <NumberField value={settings.defaultNorms.resident} min={0} max={744} onChange={(v) => setNorm('resident', v)} /> ч.
-            </label>
-            {(settings.defaultNorms.full !== DEFAULT_NORMS.full ||
-              settings.defaultNorms.half !== DEFAULT_NORMS.half ||
-              settings.defaultNorms.cabinet !== DEFAULT_NORMS.cabinet ||
-              settings.defaultNorms.resident !== DEFAULT_NORMS.resident) && (
-              <button class="linkish" onClick={() => set({ defaultNorms: { ...DEFAULT_NORMS } })}>
-                върни 160 / 80 / 160 / 160
-              </button>
-            )}
-          </div>
+          <h3>Месечна норма</h3>
+          <p class="desc">
+            Нормата се смята от работните дни в месеца: по {HOURS_PER_WORKDAY.full} часа на работен ден за пълен щат (клиницист, кабинетен лекар, специализант) и по {HOURS_PER_WORKDAY.half} часа за половин щат. Работни са
+            всички дни без съботите, неделите и празниците; ден се отбелязва като почивен или работен с щракване върху него в графика.
+          </p>
+          <p class="desc">
+            Всеки работен ден в отпуск намалява нормата с {VACATION_DAY_HOURS} часа – и при половин щат: там {HOURS_PER_WORKDAY.half} часа служат само за месечната норма. Например при 20 работни дни лекар на половин щат
+            има норма 80 часа, а с 5 работни дни в отпуск – 40 часа.
+          </p>
+          <p class="desc">
+            Часовете са цел, а не твърда граница: програмата ги разпределя справедливо, възможно най-близо до нормата. За отделен месец нормата може да се смени на ръка направо в графика.
+          </p>
         </div>
 
         <div class="card">
@@ -148,9 +137,10 @@ export function SettingsPage({ store, dataPath, version, toast }: { store: AppSt
             <button class="btn" onClick={() => void pickRestore()}>
               <Icon name="restore" /> Възстанови от копие…
             </button>
-            <span style={{ color: 'var(--text-3)' }}>Версия {version}</span>
           </div>
         </div>
+
+        <UpdateCard state={update} version={version} auto={settings.checkUpdates !== false} setAuto={(on) => set({ checkUpdates: on })} />
       </div>
 
       {restoring && (
@@ -289,6 +279,10 @@ export function HelpPage() {
               На I смяна има едно място за втори лекар. Когато специализантите са повече от един, те си го делят и получават повече дежурства с разположение; ако това не е желано, намалете нормата им за месеца.
             </li>
             <li>На разположение може да е и лекар, който същия ден е бил на работа по друго време, например сутринта в кабинета.</li>
+            <li>
+              Месечната норма е броят на работните дни в месеца по {HOURS_PER_WORKDAY.full} часа за пълен щат и по {HOURS_PER_WORKDAY.half} часа за половин щат. Всеки работен ден в отпуск я намалява с {VACATION_DAY_HOURS} часа, и при
+              половин щат. За отделен месец може да се смени на ръка в графика.
+            </li>
             <li>Нормата е цел, а не граница. Ако часовете за покриване са повече или по-малко от сбора на нормите, разликата се разпределя пропорционално на щата.</li>
             <li>Освен часовете програмата изравнява броя на нощните дежурства и на дежурствата в почивни дни между лекарите от един и същ вид.</li>
             <li>Ако няма лекар, който да поеме даден слот, без да се наруши правило, слотът остава незапълнен и се показва в червено.</li>

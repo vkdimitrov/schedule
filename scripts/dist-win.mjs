@@ -15,5 +15,8 @@ if (process.platform === 'linux' && spawnSync('wine', ['--version']).error) {
 }
 
 const { Arch, Platform, build } = require('electron-builder');
-const files = await build({ targets: Platform.WINDOWS.createTarget(['nsis', 'zip'], Arch.x64) });
+// Nothing is uploaded from here: the files are attached to the release by hand (see README).
+// Besides the installer and the zip this writes latest.yml and the installer's .blockmap,
+// which the installed program reads to find and download a new version.
+const files = await build({ targets: Platform.WINDOWS.createTarget(['nsis', 'zip'], Arch.x64), publish: 'never' });
 console.log(files.join('\n'));

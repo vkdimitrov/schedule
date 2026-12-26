@@ -34,6 +34,23 @@ export interface LoadOutcome {
   version: string;
 }
 
+/** Where the search for a newer version of the program stands. */
+export type UpdateState =
+  /** this copy cannot look for new versions (a development run) */
+  | { kind: 'unsupported' }
+  /** not checked yet */
+  | { kind: 'idle' }
+  | { kind: 'checking' }
+  /** checked: nothing newer than this version */
+  | { kind: 'latest' }
+  /** `installable`: this copy can download and install it by itself (false for the zip copy: only a link) */
+  | { kind: 'available'; version: string; installable: boolean }
+  | { kind: 'downloading'; version: string; percent: number }
+  /** downloaded: installed on restart, or when the program is closed */
+  | { kind: 'ready'; version: string }
+  /** `version` is set when getting or installing that version failed, not the check */
+  | { kind: 'failed'; message: string; version?: string };
+
 export interface Api {
   load(): Promise<LoadOutcome>;
   save(data: AppData): Promise<void>;
@@ -46,6 +63,16 @@ export interface Api {
   openFile(path: string): Promise<void>;
   saveBackup(): Promise<ExportOutcome>;
   restoreBackup(): Promise<{ restored: boolean; data?: AppData; error?: string }>;
+  updateState(): Promise<UpdateState>;
+  /** Looks for a newer version; resolves with the outcome (`latest`, `available`, `failed`…). */
+  checkForUpdate(): Promise<UpdateState>;
+  /** Downloads the version that was found; progress and outcome arrive through onUpdateState. */
+  downloadUpdate(): Promise<void>;
+  /** Closes the program, installs the downloaded version and starts it. */
+  installUpdate(): Promise<void>;
+  /** Opens the page with the latest release in the browser. */
+  openDownloadPage(): Promise<void>;
+  onUpdateState(listener: (state: UpdateState) => void): () => void;
 }
 
 declare global {

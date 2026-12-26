@@ -43,9 +43,17 @@ fill .vac-form input[type="date"] >> nth=1 | 2031-03-06
 click .vac-form button:has-text("Добави")
 expect .doc-row >> nth=6 >> .tagchip.off | 04.03 – 06.03.2031
 
-# --- generate
+# --- the norms follow the working days of the month: 8 hours a day, 4 on a half-time post
 click-text График
 expect .infobar | празен
+eval (() => { const days = Number(document.querySelector('.infobar span[title^="Работните дни"] strong').textContent); const norms = [...document.querySelectorAll('.infobar .norms input')].map((i) => Number(i.value)); if (!(days >= 15) || norms.join() !== [days * 8, days * 4, days * 8, days * 8].join()) throw new Error(`norms ${norms} for ${days} working days`); return `${days} working days, norms ${norms}`; })()
+fill .infobar .norms input >> nth=0 | 100
+wait .infobar .norms input.by-hand
+expect table.grid tr:has-text("Д-р Петров") | 100
+click-text по работни дни
+absent .infobar .norms input.by-hand
+
+# --- generate
 click-text Генерирай график
 wait .overlay
 gone .overlay
@@ -122,8 +130,13 @@ ss e2e-4-exported
 
 # --- other pages render
 click-text Настройки
+expect .settings | Нормата се смята от работните дни в месеца
 expect .settings | Дежурства на лекарите на половин щат
 expect .settings | Резервно копие
+# a development run and the unpacked Linux build cannot update themselves
+expect .settings | Обновяване на програмата
+expect .settings | не проверява за нови версии
+absent .banner.update
 click-text Правила
 expect .help | Няма поредни нощни дежурства
 expect .help | На разположение е клиницист на пълен щат или кабинетният лекар

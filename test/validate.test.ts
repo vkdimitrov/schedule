@@ -218,15 +218,65 @@ test('unavailable days and unknown doctors', () => {
   assert.ok(has(errors(inp, sched([['2027-02-03', 'night', 'X9']])), 'unknown-doctor'));
 });
 
-test('vacation reduces the norm proportionally', () => {
+test('every working day on vacation takes 8 hours off the norm, for a half-time doctor too', () => {
   const inp = feb();
   inp.doctors.find((d) => d.id === 'F1')!.vacations = [vac('2027-02-08', '2027-02-12')];
-  inp.doctors.find((d) => d.id === 'H1')!.vacations = [vac('2027-02-01', '2027-02-10')];
+  inp.doctors.find((d) => d.id === 'H1')!.vacations = [vac('2027-02-01', '2027-02-05')];
   const ctx = buildContext(inp);
   assert.equal(ctx.workdays, 20);
   assert.equal(ctx.byId.get('F1')!.norm, 120);
-  assert.equal(ctx.byId.get('H1')!.norm, 48);
+  // The 4 hours a day only make up the month's norm of 80 hours; five days off are 40 hours.
+  assert.equal(ctx.byId.get('H1')!.norm, 40);
+  assert.equal(ctx.byId.get('H1')!.vacWorkdays, 5);
   assert.equal(ctx.byId.get('K1')!.norm, 160);
+
+  // Half of the working days on vacation use up the whole half-time norm; it never goes below zero.
+  for (const [to, days, norm] of [['2027-02-10', 8, 16], ['2027-02-12', 10, 0], ['2027-02-19', 15, 0], ['2027-02-28', 20, 0]] as const) {
+    const long = feb();
+    long.doctors.find((d) => d.id === 'H1')!.vacations = [vac('2027-02-01', to)];
+    long.doctors.find((d) => d.id === 'F1')!.vacations = [vac('2027-02-01', to)];
+    const c = buildContext(long);
+    assert.equal(c.byId.get('H1')!.vacWorkdays, days);
+    assert.equal(c.byId.get('H1')!.norm, norm, `half-time, ${days} days`);
+    assert.equal(c.byId.get('F1')!.norm, 160 - 8 * days, `full-time, ${days} days`);
+  }
+});
+
+test('the norm is 8 hours for every working day of the month, 4 on a half-time post', () => {
+  const normsOf = (inp: ScheduleInput): Record<string, number> => {
+    const ctx = buildContext(inp);
+    return Object.fromEntries(ctx.docs.map((dc) => [dc.doc.id, dc.norm]));
+  };
+  const docs = (): ReturnType<typeof team> => team(1, 1, 1, 1);
+  // February 2027: 20 working days.
+  assert.deepEqual(normsOf(input(2027, 2, docs())), { K1: 160, F1: 160, H1: 80, R1: 160 });
+  // March 2027: 23 days from Monday to Friday, one of them a holiday (3 March).
+  assert.equal(buildContext(input(2027, 3, docs())).workdays, 22);
+  assert.deepEqual(normsOf(input(2027, 3, docs())), { K1: 176, F1: 176, H1: 88, R1: 176 });
+  // September 2026: 22 days from Monday to Friday, less the 22nd and the Monday after the 6th (a Sunday).
+  assert.equal(buildContext(input(2026, 9, docs())).workdays, 20);
+  // December 2026: 23 days from Monday to Friday, less 24 and 25 December and the Monday after the 26th.
+  assert.deepEqual(normsOf(input(2026, 12, docs())), { K1: 160, F1: 160, H1: 80, R1: 160 });
+
+  // A day marked as a holiday takes 8 (4) hours off, a Saturday marked as a working day adds them.
+  assert.deepEqual(normsOf(input(2027, 2, docs(), { dayOverrides: { '2027-02-10': 'holiday' } })), { K1: 152, F1: 152, H1: 76, R1: 152 });
+  assert.deepEqual(normsOf(input(2027, 2, docs(), { dayOverrides: { '2027-02-13': 'workday' } })), { K1: 168, F1: 168, H1: 84, R1: 168 });
+  // 3 March marked as a working day again.
+  assert.deepEqual(normsOf(input(2027, 3, docs(), { dayOverrides: { '2027-03-03': 'workday' } })), { K1: 184, F1: 184, H1: 92, R1: 184 });
+
+  // Every working day on vacation takes 8 hours off, on any post; days off inside it do not
+  // count, and neither do the days of the vacation that lie in another month.
+  const away = input(2027, 3, docs());
+  away.doctors.find((d) => d.id === 'F1')!.vacations = [vac('2027-03-01', '2027-03-07')];
+  away.doctors.find((d) => d.id === 'H1')!.vacations = [vac('2027-02-20', '2027-03-02'), vac('2027-03-31', '2027-04-15')];
+  away.doctors.find((d) => d.id === 'R1')!.unavailable = ['2027-03-09', '2027-03-10'];
+  assert.deepEqual(normsOf(away), { K1: 176, F1: 176 - 4 * 8, H1: 88 - 3 * 8, R1: 176 });
+
+  // A norm set by hand for the month replaces the one of its kind of post only; vacation takes the same 8 hours a day off it.
+  const byHand = input(2027, 3, docs(), { norms: { resident: 110 } });
+  byHand.doctors.find((d) => d.id === 'R1')!.vacations = [vac('2027-03-15', '2027-03-25')];
+  assert.deepEqual(normsOf(byHand), { K1: 176, F1: 176, H1: 88, R1: 110 - 9 * 8 });
+  assert.deepEqual(buildContext(byHand).norms, { full: 176, half: 88, cabinet: 176, resident: 110 });
 });
 
 test('toggling single vacation days keeps ranges tidy', () => {

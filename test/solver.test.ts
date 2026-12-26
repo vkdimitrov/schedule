@@ -193,7 +193,7 @@ test('hours are a target, never a limit: a lone doctor gets gaps, not broken rul
   const awayColleague = input(2027, 3, team(2, 0, 0));
   awayColleague.doctors.find((d) => d.id === 'F2')!.vacations = [vac('2027-03-01', '2027-03-30')];
   const noNorm = input(2027, 3, team(1, 1, 0));
-  noNorm.norms = { ...noNorm.norms, half: 0 };
+  noNorm.norms = { half: 0 };
 
   for (const [name, inp] of [['lone', lone], ['colleague away', awayColleague], ['zero norm', noNorm]] as const) {
     const res = solve(inp, [], 3);
